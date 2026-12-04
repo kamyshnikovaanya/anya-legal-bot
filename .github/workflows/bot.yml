@@ -7,7 +7,10 @@ name: bot
 on:
   workflow_dispatch:
   schedule:
+    # основной: подъём каждые 2 часа
     - cron: "23 */2 * * *"
+    # запасной: придержанный запуск раз в 6 часов (concurrency не даст второму боту работать)
+    - cron: "23 */6 * * *"
 
 # Один бот — один экземпляр: следующий запуск ждёт в очереди,
 # а не запускается параллельно (иначе Telegram отдаёт 409).
@@ -29,6 +32,7 @@ jobs:
       MAX_SECONDS: ${{ secrets.MAX_SECONDS || '20700' }}
       SNAPSHOT_EVERY: ${{ secrets.SNAPSHOT_EVERY || '600' }}
       ASSETS_URL: https://anya-legal-bot-assets.spru.site
+      ASSETS_URL2: https://anya-legal-bot-assets2.spru.site
       # LIVE_MODE=1 — бот работает «по-настоящему» (снимает вебхук, отвечает клиентам).
       # Пока LIVE_MODE=0, бот в резерве: вебхук не трогает, фоновые посты отключены.
       STANDBY_MODE: ${{ secrets.LIVE_MODE == '1' && '0' || '1' }}
@@ -70,6 +74,24 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: bash scripts/restore-data.sh
+
+      - name: Состояние восстановленной базы
+        run: |
+          db="${DATA_DIR}/legal-bot.sqlite"
+          if [ -f "$db" ]; then
+            echo "база: $db, $(wc -c < "$db") байт"
+            echo "таблицы: $(sqlite3 "$db" '.tables' 2>/dev/null)"
+            echo "заказов: $(sqlite3 "$db" 'select count(*) from orders' 2>/dev/null || echo '?')"
+            echo "kv-записей: $(sqlite3 "$db" 'select count(*) from kv' 2>/dev/null || echo '?')"
+            echo "сообщений: $(sqlite3 "$db" 'select count(*) from messages' 2>/dev/null || echo '?')"
+          else
+            echo "внимание: база не найдена в $db"
+          fi
+
+      - name: Проверка сохранения данных (тест, без отправки в ветку)
+        env:
+          DRY_RUN: "1"
+        run: bash scripts/save-data.sh
 
       - name: Проверка бота
         env:
