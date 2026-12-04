@@ -17,7 +17,9 @@ import { CATEGORY_TITLES, SERVICES, type Category } from "./catalog";
 import { generate, generateFast, generateQuick } from "./llm";
 import { sendPhotoFile } from "./upload";
 import { splitPost, sanitizePost } from "./posttext";
-import { AREA_CATEGORIES, AREA_IMAGE, CHANNEL_ID, BOT_USERNAME } from "./areas";
+import { AREA_CATEGORIES, CHANNEL_ID, BOT_USERNAME } from "./areas";
+import { pickImage, markImageUsed, poolFiles } from "./pool";
+import { generateThemedImage } from "./visual";
 
 const money = (n: number) => n.toLocaleString("ru-RU") + " ₽";
 
@@ -78,61 +80,7 @@ const REJECTED_POLLS = "promo:rejected_polls";
 
 /* ---------- картинки: пул готовых 3D-кадров с Анной ---------- */
 
-const POOL_DIR = process.env.PROMO_POOL_DIR || "/data/pool";
 
-/** Готовые 3D-изображения с Анной: файл + теги, по которым подбираем кадр под тему. */
-const POOL: { file: string; tags: string[] }[] = [
-  { file: POOL_DIR + "/contract.jpg", tags: ["договор", "контракт", "подпис", "аренда", "подряд", "купля", "проверка договора", "условия"] },
-  { file: POOL_DIR + "/claim.jpg", tags: ["претензия", "жалоба", "досудебн", "письмо", "ответ", "возврат", "отказ"] },
-  { file: POOL_DIR + "/bank.jpg", tags: ["банк", "кредит", "рассрочка", "займ", "счёт", "платёж", "финанс", "ипотек"] },
-  { file: POOL_DIR + "/flat.jpg", tags: ["квартир", "жиль", "недвижим", "выселен", "прописк", "регистрац", "жкх", "управляющ"] },
-  { file: POOL_DIR + "/car.jpg", tags: ["авто", "машин", "дтп", "гибдд", "штраф", "страхов", "осаго", "транспорт"] },
-  { file: POOL_DIR + "/work.jpg", tags: ["работ", "увольнен", "зарплат", "труд", "коллектив", "ваканс", "больничн"] },
-  { file: POOL_DIR + "/family.jpg", tags: ["семь", "развод", "алимент", "дет", "брак", "имуществ", "совместн"] },
-  { file: POOL_DIR + "/inherit.jpg", tags: ["наслед", "завещан", "нотариус", "преемник", "доля"] },
-  { file: POOL_DIR + "/business.jpg", tags: ["бизнес", "ооо", "компани", "учредител", "устав", "партнёр", "сделк", "корпоратив"] },
-  { file: POOL_DIR + "/tax.jpg", tags: ["налог", "фнс", "декларац", "вычет", "проверк", "ндс", "усн"] },
-  { file: POOL_DIR + "/docs.jpg", tags: ["документ", "шаблон", "заявлен", "иск", "образец", "оформлен", "бумаг"] },
-  { file: POOL_DIR + "/consult.jpg", tags: ["консультац", "разбор", "вопрос", "совет", "диагностик", "бесплатн"] },
-  { file: POOL_DIR + "/court.jpg", tags: ["суд", "исковое", "заседание", "решение", "апелляц", "жалоба в суд"] },
-  { file: POOL_DIR + "/shop.jpg", tags: ["магазин", "покупк", "товар", "гаранти", "возврат товара", "потребител", "сервис"] },
-  { file: POOL_DIR + "/medicine.jpg", tags: ["медиц", "врач", "клиник", "лечен", "операц", "здоровь"] },
-  { file: POOL_DIR + "/land.jpg", tags: ["земл", "участок", "кадастр", "эколог", "природ", "дача"] },
-  { file: POOL_DIR + "/ip.jpg", tags: ["авторск", "товарный знак", "бренд", "сайт", "контент", "лицензи", "интеллектуал"] },
-  { file: POOL_DIR + "/intl.jpg", tags: ["международн", "иностран", "границ", "контрагент за рубежом", "юрисдикц"] },
-  { file: POOL_DIR + "/criminal.jpg", tags: ["уголовн", "преступлен", "следств", "дознани", "подозр", "обвинен"] },
-  { file: POOL_DIR + "/admin.jpg", tags: ["административн", "штраф", "государственн", "ведомств", "чиновник", "миграц", "лицензи"] },
-  { file: POOL_DIR + "/check.jpg", tags: ["контрагент", "проверка компании", "выписк", "егрюл", "риск", "должник"] },
-];
-
-/** Подбирает кадр под тему поста. exclude — файлы, которые уже заняты в этом ролике. */
-export function pickImage(topic: string, cat: Category, exclude: string[] = []): string {
-  const low = (topic + " " + CATEGORY_TITLES[cat]).toLowerCase();
-  let best = "";
-  let bestScore = 0;
-  for (const p of POOL) {
-    if (exclude.includes(p.file)) continue;
-    let score = 0;
-    for (const t of p.tags) if (low.includes(t)) score += t.length;
-    if (score > bestScore) {
-      bestScore = score;
-      best = p.file;
-    }
-  }
-  if (best) return best;
-  // Точного совпадения по словам нет — сначала берём кадр, который подходит самой отрасли
-  // (он и по теме, и с Анной), и только если он уже использован — любой свободный из пула.
-  const area = AREA_IMAGE[cat];
-  if (area && !exclude.includes(area)) return area;
-  const free = POOL.filter((p) => !exclude.includes(p.file));
-  if (free.length) return free[exclude.length % free.length].file;
-  return area;
-}
-
-/** Все кадры пула — для подбора разных кадров внутри одного ролика. */
-export function poolFiles(): string[] {
-  return POOL.map((p) => p.file);
-}
 
 /* ---------- выбор отрасли ---------- */
 
@@ -255,10 +203,14 @@ export async function promoPostText(idea: PostIdea): Promise<{ text: string; top
 /** Публикует подтверждённый пост с картинкой Анны. */
 export async function publishPromoPost(bot: Bot, idea: PostIdea): Promise<{ id: number; cat: Category; topic: string }> {
   const { text, topic } = await promoPostText(idea);
+  // Сначала пробуем сгенерировать уникальную 3D-картинку под тему; если не вышло — берём кадр из пула.
+  let image = idea.image;
+  const generated = await generateThemedImage(topic);
+  if (generated) image = generated;
   let id: number;
   try {
     const { caption, rest } = splitPost(text);
-    id = await sendPhotoFile(CHANNEL_ID, idea.image, caption);
+    id = await sendPhotoFile(CHANNEL_ID, image, caption);
     // Только остаток текста, без повтора того, что уже под картинкой.
     if (rest) await bot.api.sendMessage(CHANNEL_ID, rest);
   } catch {
@@ -266,6 +218,7 @@ export async function publishPromoPost(bot: Bot, idea: PostIdea): Promise<{ id: 
     id = msg.message_id;
   }
   rememberChannelText(text);
+  markImageUsed(image);
   pushTo(USED_POSTS, topic);
   kvSet("channel:last_post_day", new Date().toISOString().slice(0, 10));
   return { id, cat: idea.cat, topic };

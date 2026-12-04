@@ -13,7 +13,9 @@ import { kvGet, kvSet } from "./db";
 import { CATEGORY_TITLES, SERVICES, type Category } from "./catalog";
 import { generate, generateFast, generateQuick } from "./llm";
 import { CHANNEL_ID, BOT_USERNAME } from "./areas";
-import { pickImage, pickArea, rememberChannelText } from "./promo";
+import { pickArea, rememberChannelText } from "./promo";
+import { generateThemedImage } from "./visual";
+import { pickImage } from "./pool";
 
 const run = promisify(execFile);
 
@@ -91,6 +93,7 @@ const SCRIPT_SYS = `Ты — сценарист короткого вертик�
 Ролик состоит из 4 сцен. Для каждой сцены напиши 1–2 коротких предложения — это будут субтитры и озвучка.
 Пиши живым разговорным русским языком, без markdown, без кавычек, без эмодзи внутри текста.
 Нельзя: выдумывать кейсы, отзывы, цифры клиентов, номера дел, обещать результат или выигрыш, писать про представление в суде, называть суммы.
+Нельзя упоминать канал, бота, ссылку, @username, Telegram или призыв написать — в ролике только по существу.
 Формат ответа — ровно 4 строки, каждая начинается с «СЦЕНА:».`;
 
 function wrap(text: string, max = 30): string[] {
@@ -113,7 +116,7 @@ export async function cartoonScenes(idea: CartoonIdea): Promise<Scene[]> {
   const svc = SERVICES.filter((s) => s.category === idea.cat)[0];
   let body: string[] = [];
   try {
-    const r = await generateFast(SCRIPT_SYS, `Тема ролика: «${idea.topic}». Отрасль: «${title}».`, 45000, 1400);
+    const r = await generateFast(SCRIPT_SYS, `Тема ролика: «${idea.topic}». Отрасль: «${title}».`, 20000, 1400);
     const raw = (r?.text || "").trim();
     if (!/Free limit reached|get unlimited replies|enter\.pollinations/i.test(raw)) {
       body = raw
@@ -133,19 +136,25 @@ export async function cartoonScenes(idea: CartoonIdea): Promise<Scene[]> {
       svc ? `Помощь по теме — «${svc.title}», ${money(svc.price)}.` : "Разберём вашу ситуацию онлайн.",
     ];
   }
-  const texts = [
-    body[0],
-    body[1],
-    body[2],
-    `${body[3]}\nПишите боту @${BOT_USERNAME}`,
-  ];
+  // В конце ролика никаких ссылок на канал и бота — только содержание.
+  const texts = [body[0], body[1], body[2], body[3] || `Разбираем вашу ситуацию по нормам закона.`];
   // Кадры в ролике не повторяются: первый — под тему, остальные — под текст сцены.
   const used = [idea.image];
-  return texts.map((t, i) => {
-    const img = i === 0 ? idea.image : pickImage(`${idea.topic} ${body[i]} ${t}`, idea.cat, used);
+  const scenes: Scene[] = [];
+  // Фоны для всех сцен рисуются параллельно — так ролик собирается заметно быстрее.
+  const tG = Date.now();
+  const gens = await Promise.all(texts.map((_, i) => generateThemedImage(`${idea.topic} ${body[i] || ""}`)));
+  console.log("cartoon: images", Date.now() - tG, "ms");
+  for (let i = 0; i < texts.length; i++) {
+    const t = texts[i];
+    const topic = `${idea.topic} ${body[i] || ""}`;
+    let img = i === 0 ? idea.image : pickImage(topic, idea.cat, used);
+    const gen = gens[i];
+    if (gen) img = gen;
     used.push(img);
-    return { image: img, lines: wrap(t) };
-  });
+    scenes.push({ image: img, lines: wrap(t) });
+  }
+  return scenes;
 }
 
 /* ---------- озвучка ---------- */
@@ -169,7 +178,9 @@ async function speakOnce(text: string, out: string): Promise<boolean> {
     if (!MsEdgeTTS) throw new Error("msedge-tts: нет класса MsEdgeTTS");
     const tts = new MsEdgeTTS();
     await tts.setMetadata("ru-RU-SvetlanaNeural", OUTPUT_FORMAT.AUDIO_24KHZ_48KBITRATE_MONO_MP3);
-    const dir = out.replace(/\/[^/]+$/, "");
+    // Каждой сцене — своя папка: иначе параллельные озвучки пишут в один audio.mp3.
+    const dir = out.replace(/\/[^/]+$/, "") + "/tts" + Math.random().toString(36).slice(2, 8);
+    await mkdir(dir, { recursive: true });
     const res: any = await tts.toFile(dir, text.replace(/\n/g, " "));
     const produced = res?.audioFilePath || `${dir}/audio.mp3`;
     console.log("cartoon: tts", produced);
@@ -260,17 +271,32 @@ async function renderOnce(idea: CartoonIdea, allowSilent: boolean): Promise<{ fi
   const dir = `${WORK}/${id}`;
   await mkdir(dir, { recursive: true });
   const scenes = await cartoonScenes(idea);
+  // Свой fonts.conf: без него libass ругается «Cannot load default config file» и сцены падают.
+  const fontsConf = `${dir}/fonts.conf`;
+  await writeFile(
+    fontsConf,
+    `<?xml version="1.0"?><!DOCTYPE fontconfig SYSTEM "fonts.dtd"><fontconfig><dir>${FONT.replace(/\/[^/]+$/, "")}</dir><cachedir>${dir}/fc</cachedir></fontconfig>`,
+    "utf8",
+  );
+  const ffmpegEnv = { ...process.env, FONTCONFIG_FILE: fontsConf, FONTCONFIG_PATH: dir };
   const parts: string[] = [];
   let total = 0;
 
-  for (let i = 0; i < scenes.length; i++) {
+  // Озвучка всех сцен идёт параллельно: это сетевые запросы, они не мешают друг другу.
+  const tV = Date.now();
+  const voiceJobs = scenes.map((sc, i) => speak(sc.lines.join(" "), `${dir}/s${i}.mp3`));
+  const voicedFlags = await Promise.all(voiceJobs);
+  console.log("cartoon: voice", Date.now() - tV, "ms");
+  if (!allowSilent && voicedFlags.some((v) => !v)) {
+    throw new Error("Не получилась озвучка сцены — попробуйте ещё раз");
+  }
+
+  // Сцены собираются по очереди: в контейнере 2 ядра, параллельный ffmpeg только тормозит.
+  const buildScene = async (i: number) => {
     const sc = scenes[i];
     if (!existsSync(sc.image)) throw new Error(`Нет кадра: ${sc.image}`);
-    const txt = `${dir}/s${i}.txt`;
-    await writeFile(txt, sc.lines.join("\n"), "utf8");
     const audio = `${dir}/s${i}.mp3`;
-    let voiced = await speak(sc.lines.join(" "), audio);
-    if (!voiced && !allowSilent) throw new Error("Не получилась озвучка сцены — попробуйте ещё раз");
+    const voiced = voicedFlags[i];
     if (!voiced) console.log("cartoon: scene without voice (last attempt)");
     const adur = voiced ? await duration(audio) : 0;
     const dur = voiced ? Math.max(4.5, Math.min(12, adur + 0.8)) : 6;
@@ -279,11 +305,13 @@ async function renderOnce(idea: CartoonIdea, allowSilent: boolean): Promise<{ fi
 
     const ass = `${dir}/s${i}.ass`;
     await writeFile(ass, assFile(sc.lines), "utf8");
+    // Плавный кадр без zoompan: zoompan давал дёрганье на смене кадров.
     const vf = [
-      "scale=1440:2560:force_original_aspect_ratio=increase",
-      "crop=1440:2560",
-      `zoompan=z='min(zoom+0.0007,1.18)':d=${frames}:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':s=1080x1920:fps=${FPS}`,
+      "scale=1080:1920:force_original_aspect_ratio=increase",
+      "crop=1080:1920",
+      "fps=25",
       "eq=saturation=1.22:brightness=0.03:contrast=1.05",
+      `fade=t=in:st=0:d=0.5,fade=t=out:st=${Math.max(0, dur - 0.5).toFixed(2)}:d=0.5`,
       `subtitles=${escDraw(ass)}:fontsdir=${escDraw(FONT.replace(/\/[^/]+$/, ""))}`,
     ].join(",");
 
@@ -296,7 +324,7 @@ async function renderOnce(idea: CartoonIdea, allowSilent: boolean): Promise<{ fi
       "-af", "apad,loudnorm=I=-14:TP=-1.5:LRA=11",
       "-t", String(dur),
       "-r", String(FPS),
-      "-c:v", "libx264", "-preset", "veryfast", "-threads", "2", "-crf", "28", "-pix_fmt", "yuv420p",
+      "-c:v", "libx264", "-preset", "ultrafast", "-threads", "2", "-crf", "30", "-pix_fmt", "yuv420p",
       "-c:a", "aac", "-b:a", "96k", "-ar", "24000", "-ac", "1",
       part,
     );
@@ -305,7 +333,7 @@ async function renderOnce(idea: CartoonIdea, allowSilent: boolean): Promise<{ fi
     let lastErr = "";
     for (let attempt = 1; attempt <= 3 && !done; attempt++) {
       try {
-        await run(FFMPEG, args, { maxBuffer: 64 * 1024 * 1024 });
+        await run(FFMPEG, args, { maxBuffer: 64 * 1024 * 1024, env: ffmpegEnv as any });
         done = true;
       } catch (e) {
         lastErr = String((e as Error).message || e).slice(-400);
@@ -314,8 +342,14 @@ async function renderOnce(idea: CartoonIdea, allowSilent: boolean): Promise<{ fi
       }
     }
     if (!done) throw new Error(`Сцена ${i + 1} не собралась: ${lastErr}`);
-    parts.push(part);
-  }
+    return part;
+  };
+
+  const tF = Date.now();
+  const built: string[] = [];
+  for (let i = 0; i < scenes.length; i++) built.push(await buildScene(i));
+  parts.push(...built);
+  console.log("cartoon: render", Date.now() - tF, "ms");
 
   const list = `${dir}/list.txt`;
   await writeFile(list, parts.map((p) => `file '${p}'`).join("\n"), "utf8");
@@ -333,7 +367,7 @@ export function cartoonCaption(idea: CartoonIdea): string {
     `🎬 ${idea.topic}\n\n` +
     `Отрасль: ${title}.\n` +
     (svc ? `Услуга по теме: «${svc.title}» — ${money(svc.price)}.\nОснование: ${svc.basis.slice(0, 2).join("; ")}.\n` : "") +
-    `\nРазберём вашу ситуацию онлайн: @${BOT_USERNAME}`
+    `\nРазберём вашу ситуацию онлайн.`
   );
 }
 

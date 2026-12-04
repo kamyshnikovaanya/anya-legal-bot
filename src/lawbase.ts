@@ -191,6 +191,8 @@ export function actRegistry(): ActGroup[] {
 export type FoundCite = {
   act: string;
   actName: string;
+  /** Точное название акта (с частью), если оно было указано в тексте. */
+  actExact: string;
   article: string;
   point?: string;
   part?: string;
@@ -292,10 +294,11 @@ export function extractCitations(text: string): FoundCite[] {
       const ch = near.match(/ч\.?\s*(\d+)/u);
       if (ch) part = ch[1];
     }
+    const actExact = h.variant?.act || "";
     if (mn.kind === "article") {
-      out.push({ act: h.group.short, actName, article: mn.num, part, raw: `${head} … ст. ${mn.num}` });
+      out.push({ act: h.group.short, actName, actExact, article: mn.num, part, raw: `${head} … ст. ${mn.num}` });
     } else {
-      out.push({ act: h.group.short, actName, article: "", point: mn.num, raw: `${head} … п. ${mn.num}` });
+      out.push({ act: h.group.short, actName, actExact, article: "", point: mn.num, raw: `${head} … п. ${mn.num}` });
     }
   }
   return out;
@@ -320,6 +323,8 @@ function checkCite(c: FoundCite, base: Norm[]): boolean {
   const cands = base.filter(
     (n) =>
       n.short === c.act &&
+      // Если в тексте акт назван точно (с частью/реквизитами) — статья должна быть в ЭТОЙ части.
+      (!c.actExact || n.act === c.actExact) &&
       (c.article ? n.article === c.article : !!c.point && n.point === c.point),
   );
   if (!cands.length) return false;
@@ -327,6 +332,89 @@ function checkCite(c: FoundCite, base: Norm[]): boolean {
     if (c.part && n.part && c.part !== n.part) return false;
     return true;
   });
+}
+
+/**
+ * Реквизиты актов, которые бот имеет право называть: из базы.
+ * Модель иногда выдумывает «Федеральный закон от 28.07.1998 № 149-ФЗ» —
+ * такой номер не найти в реестре актов, поэтому ловим такие ссылки отдельно.
+ */
+function knownRequisites(): Set<string> {
+  const set = new Set<string>();
+  for (const v of actRegistry().flatMap((g) => g.variants)) {
+    if (v.date && v.num) {
+      const num = v.num.replace(/\s+/g, "");
+      set.add(`${v.date}|${num}`);
+      set.add(num);
+      // «2300-1» -> «2300-1» и «2300-1-ФЗ» не существует; для «146-ФЗ» ок.
+      if (num && !/ФЗ$/.test(num)) set.add(`${num}`);
+    }
+  }
+  return set;
+}
+
+// Номер акта: «146-ФЗ», «2300-1», «1090», «22».
+const NUM_TOKEN = "[\\d.]+(?:-[\\d.]+)?(?:-ФЗ|-КоАП|-УК)?";
+const REQ_RE = new RegExp(`от\\s*(\\d{2}\\.\\d{2}\\.\\d{4})\\s*№\\s*(${NUM_TOKEN})`, "gu");
+const NUM_RE = new RegExp(`№\\s*(${NUM_TOKEN})`, "gu");
+
+/**
+ * Реквизиты актов, упомянутых в тексте, которых нет в базе.
+ * Например: «Федеральный закон от 22.12.2004 № 122-ФЗ "Налоговый кодекс"».
+ */
+export function inventedActs(text: string): string[] {
+  const known = knownRequisites();
+  const out = new Set<string>();
+  const t = normalizeText(text);
+  let m: RegExpExecArray | null;
+  const re1 = new RegExp(REQ_RE.source, "gu");
+  while ((m = re1.exec(t))) {
+    const key = `${m[1]}|${m[2].replace(/\s+/g, "")}`;
+    if (!known.has(key)) out.add(`от ${m[1]} № ${m[2]}`);
+  }
+  const re2 = new RegExp(NUM_RE.source, "gu");
+  while ((m = re2.exec(t))) {
+    const num = m[1].replace(/\s+/g, "");
+    if (!known.has(num)) out.add(`№ ${m[1]}`);
+  }
+  return [...out];
+}
+
+
+/**
+ * Убирает из текста фрагменты с несуществующими реквизитами актов
+ * (например «от 28.07.1998 № 149-ФЗ»). Такие ссылки нельзя оставлять клиенту.
+ */
+export function stripInventedActs(text: string): string {
+  const inv = inventedActs(text);
+  if (!inv.length) return text;
+  const nums = inv.map((i) => (i.includes("№") ? i.split("№")[1].trim() : i)).filter(Boolean);
+  const dates = inv.map((i) => (i.startsWith("от") ? i.slice(3).split("№")[0].trim() : "")).filter(Boolean);
+  let out = text;
+  for (const n of nums) {
+    out = out
+      .split("\n")
+      .filter((line) => !new RegExp(`№\\s*${n.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`).test(line))
+      .join("\n");
+  }
+  for (const d of dates) {
+    out = out
+      .split("\n")
+      .filter((line) => !line.includes(`от ${d}`))
+      .join("\n");
+  }
+  return out.replace(/\n{3,}/g, "\n\n").trim();
+}
+
+/** Подсказка модели: эти реквизиты актов выдуманы, использовать их нельзя. */
+export function inventedActsPrompt(inv: string[]): string {
+  if (!inv.length) return "";
+  return (
+    `\n\nВНИМАНИЕ: в предыдущем ответе указаны НЕСУЩЕСТВУЮЩИЕ реквизиты актов: ${inv.join("; ")}. ` +
+    `Таких актов в базе нет. Убери их полностью и укажи только акты и статьи из проверенного списка выше ` +
+    `с их настоящими датой и номером. Если подходящей нормы нет — напиши «точную ссылку уточню по официальному тексту» ` +
+    `и дай официальный поиск https://pravo.gov.ru/proxy/ips/? и поиск КонсультантПлюс https://www.consultant.ru/search/?q= .`
+  );
 }
 
 /** Сверяет ссылки в тексте с базой. Возвращает те, которых в базе нет. */
@@ -478,7 +566,7 @@ export function citationWarning(answer: string): string {
   ];
   return (
     answer +
-    `\n\nПроверка ссылок: перечисленные ниже нормы не подтверждены по официальному тексту, поэтому их содержание уточняйте сами: ${uniq.join("; ")}.\n` +
+    `\n\nПроверка ссылок: по следующим нормам точную ссылку уточню по официальному тексту — проверьте их сами: ${uniq.join("; ")}.\n` +
     `Официальный поиск: https://pravo.gov.ru/proxy/ips/?\nПоиск КонсультантПлюс: https://www.consultant.ru/search/?q=`
   );
 }

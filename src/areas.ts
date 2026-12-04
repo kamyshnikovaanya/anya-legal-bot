@@ -15,35 +15,12 @@ import { CATEGORY_TITLES, SERVICES, type Category } from "./catalog";
 import { generate, generateFast, generateQuick } from "./llm";
 import { sendPhotoFile } from "./upload";
 import { splitPost, sanitizePost } from "./posttext";
+import { AREA_IMAGE, pickImage, markImageUsed } from "./pool";
 
 export const CHANNEL_ID = Number(process.env.CHANNEL_ID || "-1005618898021");
 export const BOT_USERNAME = process.env.BOT_USERNAME || "anyakam_legal_bot";
 
 /** Папка с картинками отраслей (3D-стиль). */
-export const AREA_IMAGE_DIR = process.env.AREA_IMAGE_DIR || "/data/areas3d";
-
-/** Картинка отрасли (лежит в /data/areas3d/<код>.jpg). */
-export const AREA_IMAGE: Record<Category, string> = {
-  diag: AREA_IMAGE_DIR + "/diag.jpg",
-  criminal: AREA_IMAGE_DIR + "/criminal.jpg",
-  admin: AREA_IMAGE_DIR + "/admin.jpg",
-  family: AREA_IMAGE_DIR + "/family.jpg",
-  housing: AREA_IMAGE_DIR + "/housing.jpg",
-  labor: AREA_IMAGE_DIR + "/labor.jpg",
-  inherit: AREA_IMAGE_DIR + "/inherit.jpg",
-  consumer: AREA_IMAGE_DIR + "/consumer.jpg",
-  corporate: AREA_IMAGE_DIR + "/corporate.jpg",
-  tax: AREA_IMAGE_DIR + "/tax.jpg",
-  finance: AREA_IMAGE_DIR + "/finance.jpg",
-  land: AREA_IMAGE_DIR + "/land.jpg",
-  ip: AREA_IMAGE_DIR + "/ip.jpg",
-  traffic: AREA_IMAGE_DIR + "/traffic.jpg",
-  medical: AREA_IMAGE_DIR + "/medical.jpg",
-  intl: AREA_IMAGE_DIR + "/intl.jpg",
-  docs: AREA_IMAGE_DIR + "/docs.jpg",
-  check: AREA_IMAGE_DIR + "/check.jpg",
-  consult: AREA_IMAGE_DIR + "/consult.jpg",
-};
 
 const money = (n: number) => n.toLocaleString("ru-RU") + " ₽";
 
@@ -153,7 +130,9 @@ export async function areaPostText(cat: Category): Promise<{ text: string; topic
 /** Публикация поста по отрасли с картинкой. */
 export async function publishAreaPost(bot: Bot, cat: Category): Promise<{ id: number; topic: string }> {
   const { text, topic } = await areaPostText(cat);
-  const file = AREA_IMAGE[cat];
+  // Кадр под тему; уже опубликованные не повторяем.
+  const file = pickImage(topic, cat);
+  markImageUsed(file);
   let id: number;
   try {
     const { caption, rest } = splitPost(text);

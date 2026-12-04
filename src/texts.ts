@@ -1,4 +1,6 @@
-import { SERVICES, CATEGORY_TITLES, DISCLAIMER, ESCALATION_PER_DAY, servicesByCategory, type Category } from "./catalog";
+import { SERVICES, CATEGORY_TITLES, DISCLAIMER, servicesByCategory, type Category } from "./catalog";
+import { escalationNotice, escalationNoticeShort } from "./pricing";
+import { ESCALATION_PER_DAY } from "./catalog";
 
 const money = (n: number) => n.toLocaleString("ru-RU") + " ₽";
 
@@ -35,7 +37,7 @@ export function categoryKeyboard(): { inline_keyboard: { text: string; callback_
 export function serviceKeyboard(cat: Category): { inline_keyboard: { text: string; callback_data: string }[][] } {
   const items = SERVICES.filter((s) => s.category === cat);
   const rows = items.map((s) => [
-    { text: `${s.emoji} ${s.title} — ${money(s.price)}`, callback_data: `svc:${s.code}` },
+    { text: `${s.emoji} ${s.title} — ${money(s.price)} (завтра ${money(s.price + ESCALATION_PER_DAY)})`, callback_data: `svc:${s.code}` },
   ]);
   rows.push([{ text: "⬅️ К разделам", callback_data: "cat:__all" }]);
   return { inline_keyboard: rows };
@@ -96,6 +98,8 @@ export function serviceCard(code: string): string {
     "Правовое основание:",
     ...s.basis.map((b) => `• ${b}`),
     "",
+    escalationNotice(s.price),
+    "",
     "Разборы и посты о праве — в моём канале @anya_legal_help",
     "",
     DISCLAIMER,
@@ -105,7 +109,13 @@ export function serviceCard(code: string): string {
 /** Полный прайс по разделам. */
 export function priceList(): string {
   const blocks = servicesByCategory().map((c) => {
-    const rows = c.items.map((s) => `${s.emoji} ${s.title} — ${money(s.price)}`).join("\n");
+    const rows = c.items
+      .map((s) =>
+        s.price > 0
+          ? `${s.emoji} ${s.title} — ${money(s.price)} (завтра ${money(s.price + ESCALATION_PER_DAY)})`
+          : `${s.emoji} ${s.title} — бесплатно`,
+      )
+      .join("\n");
     return `▸ ${c.title}\n${rows}`;
   });
   return [
@@ -113,7 +123,8 @@ export function priceList(): string {
     "",
     ...blocks,
     "",
-    `Если оплата не поступает в день заказа, к цене добавляется ${money(ESCALATION_PER_DAY)} за каждый полный день ожидания. Полную сумму показываю сразу, после оплаты она фиксируется.`,
+    escalationNoticeShort(),
+    "Полную сумму показываю сразу, после оплаты она фиксируется.",
     "",
     "Разборы и посты о праве — в моём канале @anya_legal_help",
     "",

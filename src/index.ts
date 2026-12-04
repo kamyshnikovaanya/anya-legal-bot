@@ -1,4 +1,3 @@
-import { appendFileSync } from "node:fs";
 import { Bot, InputFile } from "grammy";
 import { Hono } from "hono";
 import { serve } from "@hono/node-server";
@@ -7,13 +6,14 @@ import {
   createOrder, getOrder, getOrderByUser, updateOrder, listOrders, stats,
   isAdmin, setAdmin, loadAdmin, appendAnswer, openOrders, awaitingOrders, paidOrders, kvGet, kvSet,
 } from "./db";
-import { generate, generateQuick, transcribeAudio, describeImage, hasGroq, translate, detectLanguageLLM } from "./llm";
+import { generateQuick, transcribeAudio, describeImage, hasGroq, translate, detectLanguageLLM } from "./llm";
 import { downloadTelegramFile, toMp3, extractAudio, extractFrames, extractTextFromFile } from "./media";
 import { mainKeyboard, serviceCard, priceList, categoryKeyboard, serviceKeyboard, languageKeyboard, cabinetKeyboard, areaKeyboard } from "./texts";
 import { startFlow, getFlow, clearFlow, saveAnswers } from "./state";
 import { splitText } from "./split";
 import { findPayment, findPaymentForOrder, markMatched, parseStatementFile, addStatement, statementSummary } from "./statement";
-import { priceForOrder, waitingDays, payableTotal, moneyFmt, quotedTotal } from "./pricing";
+import { fetchIncoming, isSeen, markSeen } from "./sber";
+import { priceForOrder, waitingDays, payableTotal, moneyFmt, quotedTotal, escalationNotice } from "./pricing";
 import { receiptData, buildReceiptPdf, receiptText } from "./receipt";
 import { detectKind, looksLikeStatement, buildRequestText, clipForBrief, RECOGNIZE_FAILED, IMAGE_FAILED } from "./incoming";
 import {
@@ -47,12 +47,16 @@ import {
   clearPreview,
   type CartoonIdea,
 } from "./cartoon";
-import { pickImage, pickArea } from "./promo";
+import { pickArea } from "./promo";
+import { pickImage } from "./pool";
 import { fiscalStatusText, fiscalSmsStart, fiscalSmsCode, registerOrderReceipt } from "./fiscal";
 import { lawyerSystem, loadHistory, saveTurn, historyText } from "./lawyer";
 import {
   normsPrompt,
   citationWarning,
+  inventedActs,
+  inventedActsPrompt,
+  stripInventedActs,
   citationFixPrompt,
   duplicateFixPrompt,
   duplicateCitations,
@@ -89,7 +93,7 @@ async function offerPostIdea(chatId: number) {
 /** Рендер мультика идёт отдельным процессом, чтобы бот отвечал сразу. */
 function startCartoonRender(chatId: number, idea: CartoonIdea) {
   bot.api
-    .sendMessage(chatId, "🎬 Запустила рендер мультика: ролик с озвучкой и субтитрами будет готов через 3–6 минут. Сначала пришлю его вам на просмотр.")
+    .sendMessage(chatId, "🎬 Запустила рендер мультика: ролик с озвучкой и субтитрами будет готов примерно через минуту. Сначала пришлю его вам на просмотр.")
     .catch(() => {});
   try {
     const proc = Bun.spawn(["bun", "run", "/app/src/cartoonjob.ts", idea.cat, idea.topic, String(chatId)], {
@@ -266,9 +270,8 @@ async function beginService(chatId: number, userId: number, username: string, co
     await askQuestion(chatId, userId, lang);
     return;
   }
-  const payable = payableTotal(order);
   const warn = await localized(
-    `\n\n⚠️ Если оплата не поступит сегодня, цена вырастет на ${ESCALATION_PER_DAY} ₽ за каждый полный день ожидания. Сейчас к оплате — ${money(payable)} (сумма с копейками — она уникальна, чтобы мы верно увидели ваш перевод).`,
+    `\n\n${escalationNotice(payableTotal(order))} В сумме есть уникальные копейки — по ним я точно вижу ваш перевод.`,
     lang,
   );
   await sendLong(chatId, t(lang, "order_created", { id: order.id }) + warn + "\n\n" + serviceCard(code));
@@ -307,7 +310,7 @@ async function finishBrief(chatId: number, userId: number, lang: Lang) {
     pay: paymentLine(total) + (cfg.bank ? `, ${cfg.bank}` : "") + ".",
   });
   const warn2 = await localized(
-    `\n\n⚠️ Цена фиксируется только после оплаты: каждый полный день ожидания добавляет ${ESCALATION_PER_DAY} ₽.`,
+    `\n\n${escalationNotice(total)} Сумма фиксируется в момент оплаты.`,
     lang,
   );
   await sendLong(chatId, text + warn2, {
@@ -420,22 +423,40 @@ async function startWork(chatId: number, orderId: number) {
     `Правовое основание (обязательно укажи в ответе со ссылкой на закон, статью, часть, пункт): ${basis}\n\n` +
     `Данные клиента:\n${brief}\n\n` +
     `Дай большой развёрнутый ответ по структуре, без сокращений.`;
-  const res = await generate(lawyerSystem("ru") + normsPrompt(`${svc.title} ${svc.brief} ${brief}`), prompt);
-  let draft = sanitizePost(res.text);
-  // Если модель сослалась на нормы, которых нет в проверенной базе, — перегенерируем с уточнением.
-  for (let i = 0; i < 1; i++) {
+  const sys = lawyerSystem("ru") + normsPrompt(`${svc.title} ${svc.brief} ${brief}`);
+  let draft = "";
+  // Жёсткий лимит времени: клиент не должен ждать вечно. 90 с на ответ, 60 с на перегенерацию.
+  try {
+    const res = await generateQuick(sys, prompt, 90_000);
+    draft = sanitizePost(res?.text || "");
+    // Если модель сослалась на нормы, которых нет в проверенной базе, — перегенерируем с уточнением.
     const bad = unverifiedCitations(draft);
-    if (!bad.length) break;
-    try {
-      const fixed = await generate(
-        lawyerSystem("ru") + normsPrompt(`${svc.title} ${svc.brief} ${brief}`) + citationFixPrompt(bad),
+    const dups = duplicateCitations(draft);
+    const inv = inventedActs(draft);
+    if (bad.length || dups.length || inv.length) {
+      const fixed = await generateQuick(
+        sys + citationFixPrompt(bad) + duplicateFixPrompt(dups) + inventedActsPrompt(inv),
         prompt,
+        60_000,
       );
-      const cand = sanitizePost(fixed.text);
-      if (unverifiedCitations(cand).length < bad.length) draft = cand;
-    } catch (e) {
-      console.error("order regen", e);
+      const cand = sanitizePost(fixed?.text || "");
+      if (
+        cand &&
+        (unverifiedCitations(cand).length < bad.length ||
+          inventedActs(cand).length < inv.length ||
+          (duplicateCitations(cand).length < dups.length && !unverifiedCitations(cand).length))
+      ) {
+        draft = cand;
+      }
     }
+    draft = stripInventedActs(draft);
+  } catch (e) {
+    console.error("order generate", e);
+  }
+  if (!draft || draft.length < 40) {
+    draft =
+      "Материал по заказу готовится, но разбор не отобразился сразу — попробуйте обновить заказ через «Мои заказы», " +
+      "либо напишите мне, и я завершу разбор вручную.";
   }
   const text = `${citationWarning(draft)}\n\n${DISCLAIMER}`;
   updateOrder(orderId, { result: text, status: "issued", deadline_at: Date.now() + 3 * 86400000 });
@@ -543,7 +564,7 @@ async function handleAdminIntent(chatId: number, text: string): Promise<boolean>
   if (cartTopic && !/опрос|пост/.test(lowText)) {
     const topic = cartTopic[1].trim().replace(/[.!?]+$/, "").slice(0, 90);
     const cat = detectCategory(topic) || pickArea();
-    await sendLong(chatId, `🎬 Делаю мультик на вашу тему: «${topic}».\nОтрасль: ${CATEGORY_TITLES[cat]}.\nПришлю черновик через 3–6 минут — с кнопками «Опубликовать в канал» и «Переделать».`);
+    await sendLong(chatId, `🎬 Делаю мультик на вашу тему: «${topic}».\nОтрасль: ${CATEGORY_TITLES[cat]}.\nПришлю черновик примерно через минуту — с кнопками «Опубликовать в канал» и «Переделать».`);
     startCartoonRender(chatId, { cat, topic, image: pickImage(topic, cat) });
     return true;
   }
@@ -553,7 +574,7 @@ async function handleAdminIntent(chatId: number, text: string): Promise<boolean>
     pendingCartoon.set(chatId, idea);
     await sendLong(
       chatId,
-      `🎬 Тема, которой ещё не было в канале: «${idea.topic}»\nОтрасль: ${CATEGORY_TITLES[idea.cat]}\n\nУже делаю — черновик пришлю через 3–6 минут. Не понравится — скажите «переделай мультик» или нажмите кнопку.`,
+      `🎬 Тема, которой ещё не было в канале: «${idea.topic}»\nОтрасль: ${CATEGORY_TITLES[idea.cat]}\n\nУже делаю — черновик пришлю примерно через минуту. Не понравится — скажите «переделай мультик» или нажмите кнопку.`,
     );
     startCartoonRender(chatId, idea);
     return true;
@@ -741,7 +762,7 @@ async function handleText(chatId: number, userId: number, username: string, text
       }
       return;
     }
-    const m = text.match(/^\/(confirm|issue|receipt|stats|orders|help_admin)\s*(\d+)?/);
+    const m = text.match(/^\/(confirm|issue|receipt|stats|orders|bank|help_admin)\s*(\d+)?/);
     if (m) {
       const cmd = m[1];
       if (cmd === "stats") {
@@ -775,6 +796,18 @@ async function handleText(chatId: number, userId: number, username: string, text
         await startWork(chatId, Number(m[2]));
         return;
       }
+      if (cmd === "bank") {
+        const txns = await fetchIncoming();
+        if (!txns) {
+          await sendLong(chatId,
+            "Проверка поступлений: автоматическая сверка со СберБизнес API не настроена (нет SBER_CLIENT_ID/SBER_TOKEN). " +
+            "Сейчас оплата сверяется по выписке: пришлите в чат выписку из СберБизнес (PDF/CSV/XLSX) — бот сам её разберёт, сопоставит с заказами и переведёт оплаченные в статус «оплачен».");
+        } else {
+          const last = txns.slice(-5).map((t) => `${t.date.slice(0, 10)} — ${money(t.amount)} — ${t.payer || "плательщик не указан"}`);
+          await sendLong(chatId, `Банк отвечает. Последние поступления:\n${last.join("\n") || "Пока пусто."}`);
+        }
+        return;
+      }
       if (cmd === "help_admin") {
         await sendLong(
           chatId,
@@ -787,6 +820,7 @@ async function handleText(chatId: number, userId: number, username: string, text
             "/fns — статус «Мой налог»\n" +
             "/fns_sms <телефон> — вход в «Мой налог» по SMS\n" +
             "/fns_code <код> — подтверждение SMS-кода\n" +
+            "/bank — проверить поступления на счёт\n" +
             "Кабинет Анны: кнопка в меню или слово «кабинет».",
         );
         return;
@@ -851,9 +885,24 @@ async function handleText(chatId: number, userId: number, username: string, text
   }
   if (low === "/my" || low === "мои заказы" || low.includes("мои заказы")) {
     const orders = listOrders().filter((o) => o.user_id === userId).slice(0, 10);
-    await sendLong(chatId, orders.length
-      ? orders.map((o) => `#${o.id} ${findService(o.service_code)?.title || o.service_code} — ${o.status} — ${money(o.price)}`).join("\n")
-      : t(lang, "no_order"));
+    const unpaid = orders.filter((o) => o.status !== "paid" && o.status !== "issued" && o.base_price > 0);
+    const lines = orders.map((o) => {
+      const paid = o.status === "paid" || o.status === "issued" || !!o.paid_at;
+      const sum = paid ? o.price : payableTotal(o);
+      return `#${o.id} ${findService(o.service_code)?.title || o.service_code} — ${o.status} — ${money(sum)}`;
+    });
+    let body = orders.length ? lines.join("\n") : t(lang, "no_order");
+    // Показываем актуальную сумму и предупреждение о росте цены по неоплаченным заказам.
+    if (unpaid.length) {
+      body += "\n\n" + unpaid.map((o) => `#${o.id}: ${escalationNotice(payableTotal(o))}`).join("\n\n");
+    }
+    await sendLong(chatId, body);
+    return;
+  }
+  if (low === "/order" || low === "заказ" || low === "оформить заказ" || low === "оформить услугу") {
+    // Клиент без оплаты получает каталог с ценами и предупреждением о росте, а не разбор.
+    await sendLong(chatId, await localized(t(lang, "category_menu"), lang), { reply_markup: categoryKeyboard() as any });
+    await sendLong(chatId, await localized(priceList(), lang));
     return;
   }
   if (low === "/lang" || low.includes("язык")) {
@@ -862,6 +911,15 @@ async function handleText(chatId: number, userId: number, username: string, text
   }
 
   // Кнопки постоянного меню.
+  if (
+    low === "👩‍💼 кабинет анны" || low === "кабинет анны" || low === "🗂 кабинет" || low === "кабинет" ||
+    low === "кабинет ани" || low === "anna кабинет" || low === "кабинет анны 📁"
+  ) {
+    if (!isAdminUser(userId)) {
+      await sendLong(chatId, "Кабинет доступен только автору канала.");
+      return;
+    }
+  }
   if (
     (low === "👩‍💼 кабинет анны" || low === "кабинет анны" || low === "🗂 кабинет" || low === "кабинет") &&
     isAdminUser(userId)
@@ -918,23 +976,29 @@ async function handleText(chatId: number, userId: number, username: string, text
     }
   }
 
-  // Выбор услуги
-  const code = matchService(text);
-  if (code) {
-    await beginService(chatId, userId, username, code, lang);
-    return;
-  }
-
   // Клиентам без оплаты развёрнутый ответ не выдаём: сначала услуга и оплата.
+  // Проверка идёт ДО выбора услуги, чтобы свободный вопрос не уводил в бриф,
+  // но сразу показывал отрасль, услугу, цену и предупреждение о росте.
+  const wantsOrder = /\b(оформ|заказ|купить|оплатить|приобрести|нужна услуга|нужна консультац)/i.test(text);
   if (!isAdminUser(userId) && !hasPaidOrder(userId)) {
+    const matched = matchService(text);
     const cat = detectCategory(text);
     const branch = cat ? CATEGORY_TITLES[cat].replace(" — услуги", "") : null;
-    const svc = cat ? SERVICES.filter((s) => s.category === cat)[0] : SERVICES.find((s) => s.code === "consult30");
+    const svc = matched
+      ? findService(matched)
+      : cat
+        ? SERVICES.filter((s) => s.category === cat)[0]
+        : SERVICES.find((s) => s.code === "consult30");
+    // Явная просьба оформить услугу — сразу создаём заказ и ведём по брифу.
+    if (wantsOrder && matched) {
+      await beginService(chatId, userId, username, matched, lang);
+      return;
+    }
     const gate = await localized(
       `🔒 Развёрнутый ответ со ссылками на закон — после оплаты услуги.\n\n` +
         (branch ? `Ваш вопрос похож на отрасль «${branch}».\n` : "") +
         (svc ? `Подходящая услуга: «${svc.title}» — ${money(svc.price)}.\n` : "") +
-        `⚠️ Если оплата не поступит сегодня, цена вырастет на ${ESCALATION_PER_DAY} ₽ за каждый полный день ожидания.\n\n` +
+        `${escalationNotice(svc ? svc.price : 0)}\n\n` +
         `Оформите услугу через меню «⚖️ Выбрать услугу» — и я сразу приступлю.`,
       lang,
     );
@@ -943,6 +1007,13 @@ async function handleText(chatId: number, userId: number, username: string, text
         inline_keyboard: [[{ text: "⚖️ Выбрать услугу", callback_data: "cat:__all" }]],
       },
     });
+    return;
+  }
+
+  // Выбор услуги
+  const code = matchService(text);
+  if (code) {
+    await beginService(chatId, userId, username, code, lang);
     return;
   }
 
@@ -958,16 +1029,18 @@ async function handleText(chatId: number, userId: number, username: string, text
     // перегенерация, если модель сослалась на непроверенные нормы
     const bad = unverifiedCitations(answer);
     const dups = duplicateCitations(answer);
-    if (bad.length || dups.length) {
+    const inv = inventedActs(answer);
+    if (bad.length || dups.length || inv.length) {
       try {
         const fixed = await generateQuick(
-          sys + citationFixPrompt(bad) + duplicateFixPrompt(dups),
+          sys + citationFixPrompt(bad) + duplicateFixPrompt(dups) + inventedActsPrompt(inv),
           historyText(turns) + "Вопрос клиента: " + text,
           60_000,
         );
         const cand = sanitizePost(fixed?.text || "");
         if (
           unverifiedCitations(cand).length < bad.length ||
+          inventedActs(cand).length < inv.length ||
           (duplicateCitations(cand).length < dups.length && !unverifiedCitations(cand).length)
         ) {
           answer = cand;
@@ -976,6 +1049,8 @@ async function handleText(chatId: number, userId: number, username: string, text
         console.error("lawyer regen", e);
       }
     }
+    // Выдуманные реквизиты актов клиенту не показываем.
+    answer = stripInventedActs(answer);
   } catch (e) {
     console.error("lawyer answer", e);
   }
@@ -1088,7 +1163,26 @@ async function filePath(fileId: string): Promise<string> {
 
 /* ---------- фоновые проверки ---------- */
 
+/** Забирает свежие зачисления из СберБизнес API (если настроен) и кладёт их в таблицу выписки. */
+async function pullBankTransactions() {
+  try {
+    const txns = await fetchIncoming();
+    if (!txns || !txns.length) return;
+    const rows = txns
+      .filter((t) => !isSeen(t.id))
+      .map((t) => {
+        const ts = Date.parse(t.date) || Date.now();
+        return { ts, amount: t.amount, payer: t.payer, raw: `sber:${t.id}` };
+      });
+    if (rows.length) addStatement(rows);
+    for (const t of txns) markSeen(t.id);
+  } catch (e) {
+    console.error("pullBankTransactions", e);
+  }
+}
+
 async function sweepPayments() {
+  await pullBankTransactions();
   for (const o of awaitingOrders()) {
     const total = payableTotal(o);
     const row = findPaymentForOrder(o.base_price, total, o.created_at, ESCALATION_PER_DAY, o.kopecks ?? 0, o.id);
@@ -1562,6 +1656,42 @@ app.post("/webhook", async (c) => {
   }
   return c.json({ ok: true });
 });
+/**
+ * Входящее уведомление от платёжного провайдера (СБП/эквайринг).
+ * Сценарий: провайдер сообщает «заказ #N оплачен на X ₽» — бот сверяет сумму
+ * с текущим итогом заказа и переводит его в статус «оплачен».
+ * Включается только если задан PAY_NOTIFY_SECRET: без него endpoint отвечает 403.
+ */
+app.post("/pay/notify", async (c) => {
+  const secret = process.env.PAY_NOTIFY_SECRET;
+  if (!secret) return c.json({ ok: false, error: "not_configured" }, 403);
+  const auth = c.req.header("x-pay-secret") || "";
+  if (auth !== secret) return c.json({ ok: false, error: "unauthorized" }, 403);
+  try {
+    const body: any = await c.req.json();
+    const orderId = Number(body?.order_id ?? body?.orderId ?? body?.id);
+    const amount = Number(body?.amount ?? body?.sum);
+    if (!orderId || !Number.isFinite(amount)) return c.json({ ok: false, error: "bad_request" }, 400);
+    const order = getOrder(orderId);
+    if (!order) return c.json({ ok: false, error: "order_not_found" }, 404);
+    if (order.paid_at) return c.json({ ok: true, order_id: orderId, status: order.status, already_paid: true });
+    const expected = payableTotal(order);
+    if (Math.abs(amount - expected) > 0.011) {
+      await notifyAdmin(`⚠️ Провайдер прислал оплату ${money(amount)} по заказу #${orderId}, а к оплате ${money(expected)}. Сверьте вручную.`);
+      return c.json({ ok: false, error: "amount_mismatch", expected });
+    }
+    updateOrder(orderId, { paid_at: Date.now(), status: "paid", price: amount });
+    await sendLong(order.user_id, t(userLang(order.user_id), "paid_ok"));
+    await sendReceipt(order.user_id, orderId);
+    await notifyAdmin(`💰 Оплата по заказу #${orderId} подтверждена провайдером: ${money(amount)} (клиент ${order.username || "id" + order.user_id}).`);
+    await startWork(order.user_id, orderId);
+    await fiscalForOrder(orderId);
+    return c.json({ ok: true, order_id: orderId, status: "paid" });
+  } catch (e) {
+    console.error("pay notify", e);
+    return c.json({ ok: false, error: "server_error" }, 500);
+  }
+});
 app.get("/cron", async (c) => {
   await sweepPayments();
   await remindUnpaid();
@@ -1576,11 +1706,7 @@ app.get("/cron", async (c) => {
   });
 });
 
-try {
-  await bot.init();
-} catch (e) {
-  console.error("[legal-bot] bot.init() не удался, продолжаю", e);
-}
+await bot.init();
 try {
   await bot.api.setMyCommands([
     { command: "start", description: "Начать" },
@@ -1598,112 +1724,27 @@ try {
 }
 
 const port = Number(process.env.PORT || 3000);
-const server = serve({ fetch: app.fetch, port, hostname: "0.0.0.0" });
+serve({ fetch: app.fetch, port, hostname: "0.0.0.0" });
 console.log(`[legal-bot] listening on ${port}`);
 
-// STANDBY_MODE=1 — режим «резерва»: фоновые действия (сверка оплат, напоминания,
-// автопосты в канал) не выполняются. Нужен, пока основной бот работает на Spru,
-// чтобы два инстанса не дублировали рассылки и посты в канал.
-const STANDBY_MODE = process.env.STANDBY_MODE === "1";
+setInterval(() => {
+  sweepPayments().catch(() => {});
+  remindUnpaid().catch(() => {});
+  runChannelCycle().catch(() => {});
+}, 10 * 60 * 1000);
 
-if (!STANDBY_MODE) {
-  setInterval(() => {
-    sweepPayments().catch(() => {});
-    remindUnpaid().catch(() => {});
-    runChannelCycle().catch(() => {});
-  }, 10 * 60 * 1000);
-} else {
-  console.log("[legal-bot] STANDBY_MODE=1 — фоновые рассылки и автопосты отключены");
+// Режим long polling (для GitHub Actions, где нет публичного HTTPS-эндпоинта).
+// Включается только переменной LONG_POLLING=1: снимает вебхук Telegram
+// и читает обновления через getUpdates. По умолчанию поведение прежнее — вебхук.
+if (process.env.LONG_POLLING === "1") {
+  console.log("[legal-bot] включаю long polling (LONG_POLLING=1)");
+  bot.start({
+    drop_pending_updates: false,
+    onStart: (me) => console.log(`[legal-bot] polling @${me.username}`),
+  })
+    .then(() => console.log("[legal-bot] long polling завершён"))
+    .catch((e) => {
+      console.error("[legal-bot] long polling ошибка:", e?.message || e);
+      process.exitCode = 1;
+    });
 }
-
-/* ---------- long polling (самостоятельный хостинг) ---------- */
-
-// BOT_POLLING=0 — вебхук-режим (по умолчанию — long polling).
-const POLLING = process.env.BOT_POLLING !== "0";
-// SKIP_DELETE_WEBHOOK=1 — не снимать вебхук (нужно, пока бот параллельно живёт на Spru).
-const SKIP_DELETE_WEBHOOK = process.env.SKIP_DELETE_WEBHOOK === "1";
-
-let shuttingDown = false;
-let pollOffset = 0;
-
-async function pollOnce(timeoutSec: number) {
-  const updates = await bot.api.getUpdates({
-    offset: pollOffset || undefined,
-    limit: 20,
-    timeout: timeoutSec,
-    allowed_updates: ["message", "callback_query", "edited_message", "channel_post", "edited_channel_post"],
-  });
-  for (const update of updates) {
-    pollOffset = update.update_id + 1;
-    try {
-      await bot.handleUpdate(update as never);
-    } catch (e) {
-      console.error("[legal-bot] ошибка обработки апдейта", update.update_id, e);
-    }
-  }
-  return updates.length;
-}
-
-async function startPolling() {
-  if (!POLLING) {
-    console.log("[legal-bot] BOT_POLLING=0 — вебхук-режим, polling не запускается");
-    return;
-  }
-  for (;;) {
-    if (shuttingDown) return;
-    try {
-      const me = await bot.api.getMe();
-      console.log(`[legal-bot] polling: @${me.username}`);
-      const info = await bot.api.getWebhookInfo();
-      if (SKIP_DELETE_WEBHOOK) {
-        console.log(`[legal-bot] текущий вебхук: ${info.url || "нет"} (SKIP_DELETE_WEBHOOK=1 — вебхук не трогаю)`);
-      } else {
-        if (info.url) console.log(`[legal-bot] снимаю вебхук: ${info.url}`);
-        await bot.api.deleteWebhook({ drop_pending_updates: false });
-        console.log("[legal-bot] вебхук снят, стартую long polling");
-      }
-      console.log("[legal-bot] long polling запущен");
-      while (!shuttingDown) {
-        const n = await pollOnce(25);
-        if (n > 0) console.log(`[legal-bot] обработано апдейтов: ${n}`);
-      }
-      console.log("[legal-bot] polling остановлен");
-    } catch (e) {
-      const msg = (e as Error)?.message || String(e);
-      console.error("[legal-bot] polling упал:", msg);
-      // 409 — вебхук активен (бот живёт на другом хостинге) или второй экземпляр.
-      // В этом случае вебхук НЕ снимаем: ждём и пробуем снова.
-      const delay = /409|Conflict/i.test(msg) ? 60_000 : 15_000;
-      await new Promise((r) => setTimeout(r, delay));
-    }
-  }
-}
-
-async function shutdown(signal: string) {
-  if (shuttingDown) return;
-  shuttingDown = true;
-  try {
-    appendFileSync(`${DATA_DIR}/shutdown.log`, `${new Date().toISOString()} ${signal}\n`);
-  } catch {}
-  try {
-    console.log(`[legal-bot] получен ${signal}, останавливаюсь`);
-  } catch {}
-  try {
-    await bot.stop();
-  } catch (e) {
-    console.error("bot.stop", e);
-  }
-  try {
-    (server as any)?.close?.();
-  } catch (e) {
-    console.error("server.close", e);
-  }
-  process.exit(0);
-}
-process.on("SIGTERM", () => void shutdown("SIGTERM"));
-process.on("SIGINT", () => void shutdown("SIGINT"));
-
-if (POLLING) {
-  void startPolling();
-}
-

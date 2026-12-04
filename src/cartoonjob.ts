@@ -6,7 +6,7 @@
  * Запуск: bun run src/cartoonjob.ts <category> <topic> <adminChatId>
  */
 import { sendCartoonPreview } from "./cartoon";
-import { pickImage } from "./promo";
+import { pickImage } from "./pool";
 import type { Category } from "./catalog";
 import { readdir, rm, stat, writeFile } from "node:fs/promises";
 

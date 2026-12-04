@@ -3,6 +3,7 @@ import { findService } from "./catalog";
 import type { Order } from "./db";
 import { payConfig } from "./i18n";
 import { priceForOrder, waitingDays, moneyFmt } from "./pricing";
+import { ESCALATION_PER_DAY } from "./catalog";
 
 export type ReceiptData = {
   orderId: number;
@@ -89,6 +90,10 @@ export async function buildReceiptPdf(d: ReceiptData): Promise<Uint8Array> {
   if (d.surcharge > 0) row(`Доплата за ожидание (${d.days} дн.)`, money(d.surcharge));
   if (d.kopecks > 0) row("Код платежа (копейки)", `${d.kopecks} коп.`);
   row("Итого", money(d.total));
+  row(
+    "Рост цены",
+    `Сумма зафиксирована в момент оплаты: рост на ${money(ESCALATION_PER_DAY)} за каждый полный день ожидания к этому заказу больше не применяется.`,
+  );
 
   doc.moveDown(0.4);
   doc.moveTo(50, doc.y).lineTo(545, doc.y).strokeColor("#d7e1ee").stroke();
@@ -121,6 +126,7 @@ export function receiptText(d: ReceiptData): string {
   if (d.kopecks > 0) rows.push(`Код платежа: ${d.kopecks} коп.`);
   rows.push(
     `Итого: ${money(d.total)}`,
+    `Сумма зафиксирована в момент оплаты: рост на ${money(ESCALATION_PER_DAY)} за каждый полный день ожидания к этому заказу больше не применяется.`,
     `Получатель: ${d.recipientName}`,
     `Телефон для перевода (СБП): ${d.recipientPhone}`
   );

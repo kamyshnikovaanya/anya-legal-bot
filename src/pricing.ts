@@ -92,6 +92,30 @@ export function formatBreakdown(p: PriceBreakdown): string {
   return `${parts.join(" + ")} = ${moneyFmt(p.total)}`;
 }
 
+/**
+ * Единое предупреждение о росте цены. Используется ВЕЗДЕ, где клиенту показывают
+ * сумму: при создании заказа, в чате без оплаты, в напоминаниях и в прайсе.
+ * Рост считается от базовой цены за каждый ПОЛНЫЙ день неоплаты.
+ */
+export function escalationNotice(total: number): string {
+  if (total <= 0) {
+    return "✅ Эта услуга бесплатная — роста цены нет, сумма 0 ₽.";
+  }
+  return (
+    `⚠️ Если сегодня не оплатите, завтра цена вырастет на ${moneyFmt(ESCALATION_PER_DAY)} ` +
+    `за каждый полный день ожидания (завтра к оплате — ${moneyFmt(round2(total + ESCALATION_PER_DAY))}). ` +
+    `Сейчас к оплате — ${moneyFmt(total)}.`
+  );
+}
+
+/** Предупреждение о росте цены без указания суммы (для каталога услуг). */
+export function escalationNoticeShort(): string {
+  return (
+    `⚠️ Если сегодня не оплатите, завтра цена вырастет на ${moneyFmt(ESCALATION_PER_DAY)} ` +
+    `за каждый полный день ожидания.`
+  );
+}
+
 export function pluralDays(n: number): string {
   const mod10 = n % 10;
   const mod100 = n % 100;
