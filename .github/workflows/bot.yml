@@ -33,7 +33,10 @@ jobs:
       # Пока LIVE_MODE=0, бот в резерве: вебхук не трогает, фоновые посты отключены.
       STANDBY_MODE: ${{ secrets.LIVE_MODE == '1' && '0' || '1' }}
       SKIP_DELETE_WEBHOOK: ${{ secrets.LIVE_MODE == '1' && '0' || '1' }}
+      # В резерве (LIVE_MODE=0) polling не запускаем, чтобы не мешать живому боту на Spru.
+      BOT_POLLING: ${{ secrets.LIVE_MODE == '1' && '1' || '0' }}
       DATA_ENC_KEY: ${{ secrets.DATA_ENC_KEY }}
+      LIVE_MODE: ${{ secrets.LIVE_MODE || '0' }}
     steps:
       - uses: actions/checkout@v4
 
@@ -75,7 +78,14 @@ jobs:
           curl -fsS "https://api.telegram.org/bot${BOT_TOKEN}/getMe" | head -c 300; echo
           curl -fsS "https://api.telegram.org/bot${BOT_TOKEN}/getWebhookInfo" | head -c 400; echo
 
+      - name: Резервный режим (бот не запускается, пока LIVE_MODE=0)
+        if: ${{ env.LIVE_MODE != '1' }}
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+        run: bash scripts/standby.sh
+
       - name: Запустить бота под supervisor
+        if: ${{ env.LIVE_MODE == '1' }}
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           ADMIN_CHAT_ID: ${{ secrets.ADMIN_CHAT_ID }}
