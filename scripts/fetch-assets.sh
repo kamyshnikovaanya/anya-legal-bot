@@ -81,4 +81,4 @@ fi
 rm -f "$manifest"
 
 log "в $DATA_DIR: $(find "$DATA_DIR" -type f | wc -l) файл(ов)"
-exit_code 0
+exit 0
