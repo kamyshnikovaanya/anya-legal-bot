@@ -1,0 +1,5 @@
+# Даннѥе бота не участвуют в слияниях
+data/** -merge
+*.sqlite -merge
+*.jpg -merge
+*.ttf -merge
