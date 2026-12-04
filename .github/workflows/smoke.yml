@@ -1,0 +1,53 @@
+name: smoke
+
+# Безопасная проверка окружения: токен, зависимости, ассеты.
+# ВЕБХУК НЕ снимается и бот НЕ запускается — живой бот на текущем
+# хостинге продолжает работать, пока переключение не подтверждено.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      DATA_DIR: /data
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Установить Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Зависимости
+        run: bun install --frozen-lockfile || bun install
+
+      - name: Каталог данных
+        run: |
+          sudo mkdir -p /data
+          sudo chown -R "$(id -u):$(id -g)" /data
+
+      - name: Ассеты
+        run: bash scripts/fetch-assets.sh
+
+      - name: Токен бота (getMe, без снятия вебхука)
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+        run: |
+          curl -fsS "https://api.telegram.org/bot${BOT_TOKEN}/getMe"
+          echo
+          curl -fsS "https://api.telegram.org/bot${BOT_TOKEN}/getWebhookInfo" | head -c 400
+          echo
+
+      - name: Итог
+        run: |
+          echo "файлов в /data: $(find /data -type f | wc -l)"
+          echo "картинок pool: $(ls /data/pool 2>/dev/null | wc -l)"
+          echo "картинок areas3d: $(ls /data/areas3d 2>/dev/null | wc -l)"
+          echo "картинок profile: $(ls /data/profile 2>/dev/null | wc -l)"
+          echo "шрифтов: $(ls /data/fonts 2>/dev/null | wc -l)"
+          echo "норм в базе: $(python3 -c "import json;print(len(json.load(open('/data/lawbase.json'))))" 2>/dev/null || echo 0)"
