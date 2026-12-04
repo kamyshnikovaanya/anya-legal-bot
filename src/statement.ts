@@ -1,12 +1,8 @@
-import { Database } from "bun:sqlite";
-import { mkdirSync } from "node:fs";
 import pdf from "pdf-parse/lib/pdf-parse.js";
 import * as XLSX from "xlsx";
+// Используем ту же БД, что и заказы: иначе сверка не найдёт таблицу orders.
+import { db } from "./db";
 
-const DATA_DIR = process.env.DATA_DIR || "/data";
-mkdirSync(DATA_DIR, { recursive: true });
-const db = new Database(`${DATA_DIR}/legal-bot.sqlite`);
-db.exec("PRAGMA journal_mode = WAL;");
 db.exec(`CREATE TABLE IF NOT EXISTS statement (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   ts INTEGER NOT NULL,
@@ -186,15 +182,27 @@ export function parseText(text: string): { ts: number; amount: number; payer: st
       if (a) amounts.push(a);
     }
     if (!amounts.length) {
-      const bare = line.match(/(?<!\d)(\d{1,3}(?:[\s ]\d{3}){1,3})(?!\d)/);
-      if (bare && (iso || dmy)) {
-        const a = parseAmount(bare[1]);
-        if (a && a >= 500) {
+      // В табличных выписках (CSV/XLSX) сумма идёт без знака валюты:
+      // «03.04.2026;12 345,67;ИВАНОВ ИВАН». Ищем число после даты.
+      const dateStr = iso?.[0] || dmy?.[0] || "";
+      const rest = dateStr ? line.replace(dateStr, " ") : line;
+      if (iso || dmy) {
+        const candidates: { raw: string; value: number; hasCents: boolean }[] = [];
+        const re = /(?<![\d.,])(\d{1,3}(?:[  ]\d{3})*|\d+)(?:[.,](\d{1,2}))?(?!\d)/g;
+        let cm: RegExpExecArray | null;
+        while ((cm = re.exec(rest))) {
+          const value = parseAmount(cm[1] + (cm[2] ? `,${cm[2]}` : ""));
+          if (!value || value < 500) continue;
+          candidates.push({ raw: cm[0], value, hasCents: !!cm[2] });
+        }
+        // Приоритет: сумма с копейками, затем первая подходящая.
+        const pick = candidates.find((c) => c.hasCents) || candidates[0];
+        if (pick) {
           currentTs = ts;
           out.push({
             ts,
-            amount: a,
-            payer: extractPayer(line.replace(bare[0], " ")),
+            amount: pick.value,
+            payer: extractPayer(line.replace(pick.raw, " ")),
             raw: line.slice(0, 300),
           });
         }

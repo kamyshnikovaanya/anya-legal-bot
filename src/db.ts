@@ -5,6 +5,7 @@ const DATA_DIR = process.env.DATA_DIR || "/data";
 mkdirSync(DATA_DIR, { recursive: true });
 const db = new Database(`${DATA_DIR}/legal-bot.sqlite`);
 db.exec("PRAGMA journal_mode = WAL;");
+export { db };
 db.exec(`CREATE TABLE IF NOT EXISTS orders (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   user_id INTEGER NOT NULL,

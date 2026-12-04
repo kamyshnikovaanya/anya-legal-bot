@@ -52,8 +52,18 @@ const EN_WORDS = ["hello", "please", "contract", "payment", "help", "thanks", "q
 const DE_WORDS = ["hallo", "bitte", "vertrag", "zahlung", "danke", "frage", "anwalt", "rechtsberatung", "dokument", "beratung", "wie viel"];
 const FR_WORDS = ["bonjour", "merci", "contrat", "paiement", "aide", "question", "avocat", "juridique", "document", "consultation", "combien"];
 const ES_WORDS = ["hola", "gracias", "por favor", "contrato", "consulta", "precio", "cuánto", "cuanto", "ayuda", "documento", "abogado"];
+/** Языки, которых нет в списке интерфейса: определяем по словам и буквам. */
+const IT_WORDS = ["avvocato", "legge", "datore di lavoro", "che cosa devo fare", "come posso", "documento", "consulenza", "mio contratto", "come fare", "grazie", "necessito"];
+const PL_WORDS = ["pracodawca", "wynagrodzenie", "co mam zrobić", "jakie przepisy", "dokument", "konsultacja", "umowa", "dziękuję", "pozwolenie", "spór"];
+const TR_WORDS = ["işveren", "ücret", "hangi kanun", "ne yapmalıyım", "danışmanlık", "belge", "sözleşme", "teşekkür", "başvuru", "dava"];
+const UK_WORDS = ["привіт", "заява", "договір", "що", "якщо", "від", "для", "будь ласка", "документ", "робітник", "зарплата", "працюю"];
 
-export type DetectResult = { lang: Lang | "other"; confident: boolean };
+export type DetectResult = {
+  lang: Lang | "other";
+  confident: boolean;
+  /** Язык вне списка интерфейса (it, pl, tr…), если он определён по словам и буквам. */
+  detected?: string;
+};
 
 /**
  * Определение языка по тексту: по алфавиту и по типичным словам.
@@ -75,8 +85,7 @@ export function detectLanguage(text: string): DetectResult {
   if (cyr / total > 0.3) {
     const low = t.toLowerCase();
     // Украинский — отличаем от русского и белорусского.
-    const ukWords = ["привіт", "заява", "договір", "що", "якщо", "від", "для", "будь ласка", "документ", "робітник", "зарплата", "працюю"];
-    if (ukWords.some((w) => low.includes(w))) return { lang: "other", confident: true };
+    if (UK_WORDS.some((w) => low.includes(w))) return { lang: "other", confident: true };
     // Белорусский: характерные слова и формы, а также буква «ў».
     const beHits = BE_WORDS.filter((w) => low.includes(w)).length;
     if (beHits > 0 || /[ў]/i.test(t)) return { lang: "be", confident: true };
@@ -86,6 +95,13 @@ export function detectLanguage(text: string): DetectResult {
 
   if (lat / total > 0.5) {
     const low = t.toLowerCase();
+    // Языки вне списка интерфейса: ищем по словам и по характерным буквам.
+    const itHits = IT_WORDS.filter((w) => low.includes(w)).length;
+    const plHits = PL_WORDS.filter((w) => low.includes(w)).length;
+    const trHits = TR_WORDS.filter((w) => low.includes(w)).length;
+    if (trHits > 0 || /[ğış]/i.test(t)) return { lang: "other", confident: true, detected: "tr" };
+    if (plHits > 0 || /[łżźę]/i.test(t)) return { lang: "other", confident: true, detected: "pl" };
+    if (itHits > 0) return { lang: "other", confident: true, detected: "it" };
     const deHits = DE_WORDS.filter((w) => low.includes(w)).length;
     const frHits = FR_WORDS.filter((w) => low.includes(w)).length;
     const esHits = ES_WORDS.filter((w) => low.includes(w)).length;

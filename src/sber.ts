@@ -57,6 +57,8 @@ export type SberConfig = {
   tokenUrl: string;
   refreshUrl: string;
   scope: string;
+  /** Единица суммы в ответе банка: "rubles" (по умолчанию) или "kopecks". */
+  amountUnit: "rubles" | "kopecks";
   /** Сколько последних дней выписки смотрим (сегодня + предыдущие). */
   days: number;
 };
@@ -80,6 +82,7 @@ export function sberConfig(): SberConfig | null {
     tokenUrl: process.env.SBER_TOKEN_URL || `${base}/fintech/api/v2/token`,
     refreshUrl: process.env.SBER_REFRESH_URL || `${base}/fintech/api/v2/token/refresh`,
     scope: process.env.SBER_SCOPE || "GET_STATEMENT_ACCOUNT",
+    amountUnit: String(process.env.SBER_AMOUNT_UNIT || "rubles").toLowerCase() === "kopecks" ? "kopecks" : "rubles",
     days: Math.max(1, Math.min(30, Number(process.env.SBER_STATEMENT_DAYS || 2) || 2)),
   };
 }
@@ -155,20 +158,26 @@ function ymd(d: Date): string {
   return d.toISOString().slice(0, 10);
 }
 
+/** Единица суммы по умолчанию (в официальной спецификации не указана — задаётся настройкой). */
+function defaultUnit(): "rubles" | "kopecks" {
+  return String(process.env.SBER_AMOUNT_UNIT || "rubles").toLowerCase() === "kopecks" ? "kopecks" : "rubles";
+}
+
 /** Суммы приходят числами; валюта — отдельным ISO-кодом. */
-function toRub(v: any): number | null {
+function toRub(v: any, unit: "rubles" | "kopecks" = defaultUnit()): number | null {
   const n = Number(v?.amount ?? v);
   if (!Number.isFinite(n) || n <= 0) return null;
   const cur = String(v?.currencyName || v?.currency || "RUB").toUpperCase();
   if (cur !== "RUB" && cur !== "RUR") return null;
-  return Math.round(n * 100) / 100;
+  const rub = unit === "kopecks" ? n / 100 : n;
+  return Math.round(rub * 100) / 100;
 }
 
 /**
  * Приводит операции из ответа Sber API к единому виду.
  * Оставляем только зачисления (CREDIT): расходные операции по счёту не интересуют.
  */
-export function normalizeTransactions(json: any): BankTxn[] {
+export function normalizeTransactions(json: any, unit: "rubles" | "kopecks" = defaultUnit()): BankTxn[] {
   const rows: any[] = Array.isArray(json?.transactions)
     ? json.transactions
     : Array.isArray(json?.payload)
@@ -180,7 +189,7 @@ export function normalizeTransactions(json: any): BankTxn[] {
   for (const r of rows) {
     const direction = String(r?.direction || "").toUpperCase();
     if (direction && direction !== "CREDIT") continue;
-    const amount = toRub(r?.amountRub ?? r?.amount);
+    const amount = toRub(r?.amountRub ?? r?.amount, unit);
     if (amount === null) continue;
     const id = String(r?.uuid || r?.operationId || r?.hashAbc || r?.number || "").trim();
     if (!id) continue;
@@ -200,6 +209,8 @@ export function normalizeTransactions(json: any): BankTxn[] {
 async function fetchDay(cfg: SberConfig, token: string, date: string): Promise<any[]> {
   const out: any[] = [];
   let page = 1;
+  let currentToken = token;
+  let refreshed = false;
   const seen = new Set<string>();
   while (page <= 20) {
     const url =
@@ -208,9 +219,18 @@ async function fetchDay(cfg: SberConfig, token: string, date: string): Promise<a
       `&statementDate=${encodeURIComponent(date)}` +
       `&page=${page}`;
     const res = await fetch(url, {
-      headers: { Authorization: token, Accept: "application/json" },
+      headers: { Authorization: currentToken, Accept: "application/json" },
       signal: AbortSignal.timeout(25_000),
     });
+    // Токен протух — обновляем по refresh_token и повторяем запрос один раз.
+    if (res.status === 401 && !refreshed && cfg.refreshToken) {
+      refreshed = true;
+      const next = await refreshAccessToken(cfg);
+      if (next) {
+        currentToken = next;
+        continue; // повторяем текущую страницу с новым токеном
+      }
+    }
     if (!res.ok) return out;
     const j: any = await res.json().catch(() => null);
     const txns: any[] = Array.isArray(j?.transactions) ? j.transactions : [];

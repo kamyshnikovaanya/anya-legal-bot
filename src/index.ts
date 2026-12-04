@@ -912,7 +912,11 @@ async function handleText(chatId: number, userId: number, username: string, text
   // Язык, которого нет в списке интерфейса (итальянский, польский, турецкий…):
   // запоминаем и отвечаем на нём же.
   let customLang = kvGet(`lang:${userId}`) || "";
-  if (det.lang === "other" || !det.confident) {
+  // Язык определён по словам и буквам (итальянский, польский, турецкий) — ответим на нём.
+  if (det.detected && det.detected !== "ru" && det.detected !== "be") {
+    customLang = det.detected;
+    kvSet(`lang:${userId}`, customLang);
+  } else if (det.lang === "other" || !det.confident) {
     try {
       const llmLang = await detectLanguageLLM(text);
       if ((SUPPORTED as string[]).includes(llmLang)) {
@@ -1768,6 +1772,53 @@ bot.on("callback_query:data", async (ctx) => {
     await beginService(ctx.chat!.id, ctx.from!.id, ctx.from!.username || "", rawId, lang);
     return;
   }
+
+  /* Калькулятор цены: отрасль → услуга → расчёт. */
+  if (kind === "calc") {
+    const chatId = ctx.chat!.id;
+    const userId = ctx.from!.id;
+    if (rawId === "menu") {
+      await sendMenu(chatId);
+      return;
+    }
+    if (rawId === "cat") {
+      if (!rest || rest === "__all") {
+        await calcStart(chatId);
+        return;
+      }
+      const catInfo = servicesByCategory().find((c) => c.category === rest);
+      if (catInfo) {
+        await bot.api.sendMessage(chatId, `▸ ${catInfo.title}`, { reply_markup: calcServiceKeyboard(catInfo.category) as any });
+      } else {
+        await calcStart(chatId);
+      }
+      return;
+    }
+    if (rawId === "svc" && rest) {
+      await calcShow(chatId, userId, rest, calcWaitingDays(userId));
+      return;
+    }
+    if (rawId === "svcback" && rest) {
+      const svc = findService(rest);
+      if (!svc) {
+        await calcStart(chatId);
+        return;
+      }
+      await bot.api.sendMessage(chatId, `▸ ${svc.category}`, {
+        reply_markup: calcServiceKeyboard(svc.category) as any,
+      });
+      return;
+    }
+    if (rawId === "days" && rest) {
+      const seg = rest.split(":");
+      const code = seg[0];
+      const days = Number(seg[1]);
+      await calcShow(chatId, userId, code, Number.isFinite(days) && days >= 0 ? days : 0);
+      return;
+    }
+    await calcStart(chatId);
+    return;
+  }
 });
 
 bot.on("message:text", async (ctx) => {
@@ -1890,6 +1941,7 @@ try {
   await bot.api.setMyCommands([
     { command: "start", description: "Начать" },
     { command: "price", description: "Цены" },
+    { command: "calc", description: "Калькулятор цены" },
     { command: "order", description: "Оформить заказ" },
     { command: "lang", description: "Язык (language)" },
     { command: "about", description: "Обо мне" },

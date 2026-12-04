@@ -71,7 +71,7 @@ export function calcText(svc: Service, days: number, admin: boolean): string {
     `🧮 ${svc.emoji} ${svc.title}`,
     "",
     `Базовая цена: ${moneyFmt(q.base)}`,
-    `Ждёте: ${q.days} ${pluralDays(q.days)}`,
+    `Ждёте: ${q.days} ${pluralDays(q.days)}`.replace("Ждёте: 0 дней", "Ожидание ещё не началось (0 полных дней)"),
     `Рост за ожидание: +${moneyFmt(q.escalation)} (${moneyFmt(ESCALATION_PER_DAY)} за полный день)`,
     "",
     `К оплате сегодня: ${moneyFmt(q.total)}`,
