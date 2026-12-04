@@ -45,7 +45,7 @@ jobs:
           bases = [os.environ["ASSETS_URL"], os.environ["ASSETS_URL2"]]
           for base in bases:
               try:
-                  files = json.load(urllib.request.urlopen(base + "/manifest.json"))["files"]
+                  files = json.load(urllib.request.urlopen(base + "/manifest.json", timeout=30))["files"]
               except Exception as e:
                   print("манифест не прочитан", base, e)
                   continue
@@ -72,6 +72,7 @@ jobs:
             echo "изменений нет"
           else
             git commit -m "Синхронизация кода и ассетов с продакшена"
+            git pull --rebase origin "${GITHUB_REF_NAME:-main}" || git fetch origin && git rebase "origin/${GITHUB_REF_NAME:-main}"
             git push origin "HEAD:${GITHUB_REF_NAME:-main}"
             echo "файлы обновлены"
           fi
