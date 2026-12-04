@@ -1,9 +1,10 @@
 name: sync-repo-files
 
-# Раскладывает актуальные файлы репозитория (воркфлоу, скрипты, README)
-# из внешнего хранилища в ветку main. Файлы лежат там в repo-files.json
-# (путь + base64), чтобы их можно было обновлять без ручного копирования.
-# Коммит делается от имени Анны, обычным push, без force.
+# Раскладывает актуальные файлы репозитория (скрипты, README) в ветку main.
+# Файлы лежат во внешнем хранилище в repo-files.json (путь + base64).
+# ВАЖНО: GITHUB_TOKEN не умеет менять файлы .github/workflows/* — поэтому
+# воркфлоу не коммитятся и не пушатся этим шагом (их обновляет сам репозиторий
+# через API или личный токен GH_PAT).
 on:
   workflow_dispatch:
 
@@ -35,16 +36,17 @@ jobs:
           rm -f repo-files.json
           chmod +x scripts/*.sh 2>/dev/null || true
 
-      - name: Закоммитить от имени Анны
+      - name: Закоммитить от имени Анны (без воркфлоу)
         run: |
           set -euo pipefail
           git config user.name "Anna Kamyshnikova"
           git config user.email "kamyshnikova.annie@yandex.ru"
-          git add -A
+          git add -A -- . ':!.github/workflows'
           if git diff --cached --quiet; then
             echo "изменений нет"
           else
-            git commit -m "Настройка GitHub-хостинга: воркфлоу, скрипты, README"
+            git commit -m "Настройка GitHub-хостинга: скрипты и README"
             git push origin "HEAD:${GITHUB_REF_NAME:-main}"
             echo "файлы обновлены"
           fi
+          git status --porcelain .github/workflows || true

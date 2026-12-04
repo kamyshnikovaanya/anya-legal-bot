@@ -1,8 +1,9 @@
 name: seed-data
 
-# Creates the bot-data branch (data storage) with an initial database snapshot.
-# The branch is NOT a mirror of main: an orphan commit with data files only.
-# Force-push to bot-data is forbidden.
+# Создаёт ветку bot-data (отдельное хранилище данных) с первым снимком базы.
+# Ветка НЕ является зеркалом main: это «сиротская» ветка только с файлами данных.
+# В снимке — зашифрованная база (ключ DATA_ENC_KEY), открытых данных нет.
+# Force-push по bot-data запрещён: снимок кладётся обычным push.
 on:
   workflow_dispatch:
 
@@ -14,38 +15,48 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
+      DATA_BRANCH: ${{ secrets.DATA_BRANCH || 'bot-data' }}
       ASSETS_URL: https://anya-legal-bot-assets.spru.site
       GIT_AUTHOR_NAME: Anna Kamyshnikova
       GIT_AUTHOR_EMAIL: kamyshnikova.annie@yandex.ru
       GIT_COMMITTER_NAME: Anna Kamyshnikova
       GIT_COMMITTER_EMAIL: kamyshnikova.annie@yandex.ru
     steps:
-      - name: Download database snapshot
+      - name: Скачать зашифрованный снимок
         run: |
           set -euo pipefail
-          mkdir -p "$GITHUB_WORKSPACE/data"
-          curl -fsS "$ASSETS_URL/seed-bundle.json" -o seed-bundle.json
-          python3 -c "import base64,json; d=json.load(open('seed-bundle.json'))['db_b64']; open('data/legal-bot.sqlite','wb').write(base64.b64decode(d))"
-          rm -f seed-bundle.json
-          ls -l data
+          mkdir -p "$RUNNER_TEMP/seed"
+          curl -fsSL "$ASSETS_URL/seed-bundle.json" -o "$RUNNER_TEMP/seed/seed.json"
+          python3 - "$RUNNER_TEMP/seed/seed.json" "$RUNNER_TEMP/seed/snapshot.enc" <<'PY'
+          import base64, json, sys
+          j = json.load(open(sys.argv[1]))
+          b64 = j.get("snapshot_b64") or j.get("enc_b64") or j.get("data")
+          if not b64:
+              raise SystemExit("в бандле нет поля со снимком")
+          open(sys.argv[2], "wb").write(base64.b64decode(b64))
+          print("снимок получен")
+          PY
+          ls -l "$RUNNER_TEMP/seed/snapshot.enc"
 
-      - name: Create bot-data branch
+      - name: Создать ветку bot-data
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          rm -rf /tmp/botdata
-          mkdir -p /tmp/botdata
-          cd /tmp/botdata
+          rm -rf "$RUNNER_TEMP/botdata"
+          mkdir -p "$RUNNER_TEMP/botdata"
+          cd "$RUNNER_TEMP/botdata"
           git init -q
-          git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          git remote add origin "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
           git config user.name "$GIT_AUTHOR_NAME"
           git config user.email "$GIT_AUTHOR_EMAIL"
-          git symbolic-ref HEAD refs/heads/bot-data
+          git symbolic-ref HEAD "refs/heads/$DATA_BRANCH"
           mkdir -p data
-          cp "$GITHUB_WORKSPACE/data/legal-bot.sqlite" data/legal-bot.sqlite
+          cp "$RUNNER_TEMP/seed/snapshot.enc" data/snapshot.enc
           printf '%s\n' '* -merge' > .gitattributes
-          echo "# bot-data" > README.md
+          echo "# bot-data — хранилище данных бота (зашифрованные снимки)." > README.md
           git add -A
-          git commit -q -m "Initial bot data snapshot"
-          git push origin refs/heads/bot-data:refs/heads/bot-data
+          git commit -q -m "Начальный снимок данных бота"
+          git push origin "refs/heads/$DATA_BRANCH:refs/heads/$DATA_BRANCH"
           git log --oneline -1
           git ls-tree -r --name-only HEAD
