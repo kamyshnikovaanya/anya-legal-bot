@@ -57,10 +57,12 @@ jobs:
 
       - name: Инструменты (ffmpeg, sqlite3)
         run: |
-          command -v ffmpeg >/dev/null || (sudo apt-get update && sudo apt-get install -y ffmpeg)
-          command -v sqlite3 >/dev/null || (sudo apt-get update && sudo apt-get install -y sqlite3)
-          ffmpeg -version | head -1
-          sqlite3 --version
+          set +e
+          command -v ffmpeg >/dev/null || (sudo apt-get update -qq && timeout 420 sudo apt-get install -y --no-install-recommends ffmpeg) || echo "внимание: ffmpeg не поставился — мультики временно недоступны"
+          command -v sqlite3 >/dev/null || (sudo apt-get update -qq && timeout 300 sudo apt-get install -y sqlite3) || echo "внимание: sqlite3 не поставился"
+          ffmpeg -version 2>/dev/null | head -1 || echo "ffmpeg отсутствует"
+          sqlite3 --version 2>/dev/null || echo "sqlite3 отсутствует"
+          exit 0
 
       - name: Каталог данных
         run: |
