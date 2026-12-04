@@ -1,8 +1,8 @@
 name: seed-data
 
-# Создаёт ветку bot-data (хранилище даннѥх) с первичным снимком базы.
-# Ветка НЕ является зеркалом main: делается «сиротский» коммит с одними
-# только файлами данных. Force-push по bot-data запрещён.
+# Creates the bot-data branch (data storage) with an initial database snapshot.
+# The branch is NOT a mirror of main: an orphan commit with data files only.
+# Force-push to bot-data is forbidden.
 on:
   workflow_dispatch:
 
@@ -20,20 +20,21 @@ jobs:
       GIT_COMMITTER_NAME: Anna Kamyshnikova
       GIT_COMMITTER_EMAIL: kamyshnikova.annie@yandex.ru
     steps:
-      - name: Скачать снимок базы
+      - name: Download database snapshot
         run: |
           set -euo pipefail
           mkdir -p "$GITHUB_WORKSPACE/data"
           curl -fsS "$ASSETS_URL/seed-bundle.json" -o seed-bundle.json
-          python3 -c "import base64,json,os; d=json.load(open('seed-bundle.json'))['db_b64']; open('data/legal-bot.sqlite','wb').write(base64.b64decode(d))"
+          python3 -c "import base64,json; d=json.load(open('seed-bundle.json'))['db_b64']; open('data/legal-bot.sqlite','wb').write(base64.b64decode(d))"
           rm -f seed-bundle.json
           ls -l data
 
-      - name: Создать ветку bot-data
+      - name: Create bot-data branch
         run: |
           set -euo pipefail
           rm -rf /tmp/botdata
-          mkdir -p /tmp/botdata && cd /tmp/botdata
+          mkdir -p /tmp/botdata
+          cd /tmp/botdata
           git init -q
           git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
           git config user.name "$GIT_AUTHOR_NAME"
@@ -42,9 +43,9 @@ jobs:
           mkdir -p data
           cp "$GITHUB_WORKSPACE/data/legal-bot.sqlite" data/legal-bot.sqlite
           printf '%s\n' '* -merge' > .gitattributes
-          python3 -c "open('README.md','w').write('# Ветка bot-data\n\nХранит данные юридического бота: базу SQLite, снимки картинок и шрифтов.\n\nПравила: ветка не зеркалит main, force-push запрещён.\n')"
+          echo "# bot-data" > README.md
           git add -A
-          git commit -q -m "Начальный снимок данных бота"
+          git commit -q -m "Initial bot data snapshot"
           git push origin refs/heads/bot-data:refs/heads/bot-data
           git log --oneline -1
           git ls-tree -r --name-only HEAD
