@@ -12,6 +12,7 @@ export function mainKeyboard(admin = false): {
   const rows: string[][] = [];
   // Кнопка кабинета — первой строкой, чтобы Анна видела её сразу.
   if (admin) rows.push(["👩‍💼 Кабинет Анны"]);
+  rows.push(["⚖️ Выбрать услугу"]);
   for (let i = 0; i < cats.length; i += 2) rows.push(cats.slice(i, i + 2));
   rows.push(["💰 Все цены и правила"]);
   rows.push(["📋 Мои заказы"]);

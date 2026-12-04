@@ -7,7 +7,7 @@
  */
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { mkdir, writeFile, rm, readFile } from "node:fs/promises";
+import { mkdir, writeFile, rm, readFile, stat } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { kvGet, kvSet } from "./db";
 import { CATEGORY_TITLES, SERVICES, type Category } from "./catalog";
@@ -152,8 +152,10 @@ export async function cartoonScenes(idea: CartoonIdea): Promise<Scene[]> {
 
 async function speak(text: string, out: string): Promise<boolean> {
   // Сервис озвучки иногда обрывает поток — пробуем много раз с растущей паузой.
+  const deadline = Date.now() + 150000;
   for (let attempt = 1; attempt <= 10; attempt++) {
     if (await speakOnce(text, out)) return true;
+    if (Date.now() > deadline) break;
     await new Promise((r) => setTimeout(r, 1200 + attempt * 800));
   }
   return false;
@@ -173,6 +175,24 @@ async function speakOnce(text: string, out: string): Promise<boolean> {
     console.log("cartoon: tts", produced);
     if (existsSync(produced)) {
       await run("mv", [produced, out]);
+      // Отбрасываем обрезанный или пустой файл: иначе сцена останется без голоса.
+      let size = 0;
+      try {
+        size = (await stat(out)).size;
+      } catch {
+        size = 0;
+      }
+      const dur = await duration(out);
+      if (size < 1500 || dur < 0.8) {
+        console.log("cartoon: tts short", size, dur);
+        try {
+          await rm(out, { force: true });
+        } catch {
+          /* ignore */
+        }
+        return false;
+      }
+      console.log("cartoon: tts ok", size, dur);
       return true;
     }
   } catch (e) {
@@ -219,7 +239,22 @@ function escDraw(p: string) {
   return p.replace(/\\/g, "/").replace(/:/g, "\\:").replace(/'/g, "\\'");
 }
 
+/** Рендер с автоповтором всего ролика: 3 попытки, на последней — допускаем сцены без голоса. */
 export async function renderCartoon(idea: CartoonIdea): Promise<{ file: string; seconds: number }> {
+  let lastErr: unknown = null;
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    try {
+      return await renderOnce(idea, attempt === 3);
+    } catch (e) {
+      lastErr = e;
+      console.log("cartoon: render attempt failed", attempt, String((e as Error)?.message || e).slice(0, 200));
+      await new Promise((r) => setTimeout(r, 4000));
+    }
+  }
+  throw lastErr instanceof Error ? lastErr : new Error(String(lastErr));
+}
+
+async function renderOnce(idea: CartoonIdea, allowSilent: boolean): Promise<{ file: string; seconds: number }> {
   if (!FONT) throw new Error("Не найден шрифт с кириллицей (DejaVuSans.ttf)");
   const id = Date.now().toString(36);
   const dir = `${WORK}/${id}`;
@@ -234,10 +269,11 @@ export async function renderCartoon(idea: CartoonIdea): Promise<{ file: string; 
     const txt = `${dir}/s${i}.txt`;
     await writeFile(txt, sc.lines.join("\n"), "utf8");
     const audio = `${dir}/s${i}.mp3`;
-    const voiced = await speak(sc.lines.join(" "), audio);
-    if (!voiced) throw new Error("Не получилась озвучка сцены — попробуйте ещё раз");
-    const adur = await duration(audio);
-    const dur = Math.max(4.5, Math.min(12, adur + 0.8));
+    let voiced = await speak(sc.lines.join(" "), audio);
+    if (!voiced && !allowSilent) throw new Error("Не получилась озвучка сцены — попробуйте ещё раз");
+    if (!voiced) console.log("cartoon: scene without voice (last attempt)");
+    const adur = voiced ? await duration(audio) : 0;
+    const dur = voiced ? Math.max(4.5, Math.min(12, adur + 0.8)) : 6;
     const frames = Math.round(dur * FPS);
     total += dur;
 

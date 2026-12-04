@@ -43,11 +43,73 @@ export function listStatement(limit = 50): StmtRow[] {
   return db.query("SELECT * FROM statement ORDER BY ts DESC LIMIT ?").all(limit) as StmtRow[];
 }
 
+/** Допуск при сопоставлении: 1 копейка (округление и разбор выписки). */
+const TOL = 0.011;
+
+/** Точное совпадение суммы с допуском в 1 копейку. */
 export function findPayment(amount: number, sinceTs: number): StmtRow | null {
   const rows = db
-    .query("SELECT * FROM statement WHERE matched=0 AND amount=? AND ts>=? ORDER BY ts DESC LIMIT 1")
-    .get(amount, sinceTs) as StmtRow | null;
-  return rows ?? null;
+    .query("SELECT * FROM statement WHERE matched=0 AND ts>=? ORDER BY ts DESC LIMIT 200")
+    .all(sinceTs) as StmtRow[];
+  const hit = rows.find((r) => Math.abs(r.amount - amount) <= TOL);
+  return hit ?? null;
+}
+
+/**
+ * Поиск оплаты по заказу.
+ *
+ * Сумма к оплате уникальна: базовая цена + рост за полные дни ожидания + копейки заказа.
+ * Принимаем и сумму, названную раньше (за меньшее число дней ожидания), — у неё те же
+ * копейки заказа, поэтому платёж всё равно однозначно принадлежит этому заказу.
+ * Чужие суммы (другие клиенты) не подходят: у них свои копейки.
+ */
+export function findPaymentForOrder(
+  base: number,
+  total: number,
+  sinceTs: number,
+  step: number,
+  kopecks: number = 0,
+  orderId: number = 0,
+): StmtRow | null {
+  if (total <= 0) return null;
+  const kop = Math.max(0, Math.min(99, kopecks));
+  const days = step > 0 ? Math.max(0, Math.round((total - base - kop / 100) / step)) : 0;
+  // Допустимые суммы: за текущий день ожидания и за все предыдущие.
+  const acceptable: number[] = [];
+  for (let k = days; k >= 0; k--) {
+    acceptable.push(Math.round((base + k * step + kop / 100) * 100) / 100);
+  }
+  const rows = db
+    .query("SELECT * FROM statement WHERE matched=0 AND ts>=? ORDER BY ts DESC LIMIT 300")
+    .all(sinceTs) as StmtRow[];
+  const cents = (n: number) => Math.round(n * 100);
+  // Сначала — точное совпадение до копейки: так платёж не перехватит другой заказ.
+  for (const a of acceptable) {
+    const c = cents(a);
+    const hit = rows.find((r) => cents(r.amount) === c);
+    if (hit) return hit;
+  }
+  // Допуск в 1 копейку (округление перевода). Платёж с отклонением в копейку
+  // не подхватим, если эти копейки принадлежат другому заказу.
+  for (const a of acceptable) {
+    const c = cents(a);
+    // Перебираем ВСЕ близкие строки, а не только первую: первая может принадлежать другому заказу.
+    const cands = rows
+      .filter((r) => Math.abs(cents(r.amount) - c) <= 1)
+      .sort((x, y) => Math.abs(cents(x.amount) - c) - Math.abs(cents(y.amount) - c));
+    for (const hit of cands) {
+      if (kop === 0) return hit;
+      const devKop = cents(hit.amount) - cents(base) - Math.round(days * step * 100);
+      if (devKop < 1 || devKop > 99) return hit;
+      const other = db
+        .query(
+          "SELECT id FROM orders WHERE kopecks=? AND id<>? AND paid_at IS NULL LIMIT 1",
+        )
+        .get(devKop, orderId) as { id: number } | null;
+      if (!other) return hit;
+    }
+  }
+  return null;
 }
 
 export function markMatched(id: number): void {
@@ -61,7 +123,7 @@ const DATE_ISO = /\b(\d{4})-(\d{2})-(\d{2})\b/;
 function parseAmount(raw: string): number | null {
   const n = raw.replace(/[\s ]/g, "").replace(",", ".");
   const v = Number(n);
-  return Number.isFinite(v) && v > 0 ? Math.round(v) : null;
+  return Number.isFinite(v) && v > 0 ? Math.round(v * 100) / 100 : null;
 }
 
 function norm(s: string): string {

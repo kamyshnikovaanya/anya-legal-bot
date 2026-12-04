@@ -2,7 +2,7 @@ import PDFDocument from "pdfkit";
 import { findService } from "./catalog";
 import type { Order } from "./db";
 import { payConfig } from "./i18n";
-import { priceForOrder } from "./pricing";
+import { priceForOrder, waitingDays, moneyFmt } from "./pricing";
 
 export type ReceiptData = {
   orderId: number;
@@ -10,6 +10,8 @@ export type ReceiptData = {
   base: number;
   days: number;
   surcharge: number;
+  /** Уникальные копейки заказа — входят в итоговую сумму. */
+  kopecks: number;
   total: number;
   paidAt: Date;
   recipientName: string;
@@ -21,20 +23,24 @@ export type ReceiptData = {
 };
 
 /**
- * Данные чека. После оплаты сумма зафиксирована: priceForOrder для оплаченного заказа
- * всегда возвращает базовую цену (см. pricing.ts).
+ * Данные чека. В чеке — фактически оплаченная сумма (включая доплату за дни ожидания),
+ * а не базовая цена услуги: в order.price хранится сумма, которую реально перевели.
  */
 export function receiptData(o: Order): ReceiptData {
   const s = findService(o.service_code);
   const p = priceForOrder(o);
   const cfg = payConfig();
+  const paidTotal = o.price > 0 ? o.price : p.base;
+  const days = o.paid_at ? waitingDays(o.created_at, o.paid_at) : p.escalationDays;
+  const kop = Math.max(0, Math.min(99, o.kopecks ?? 0));
   return {
     orderId: o.id,
     serviceTitle: s?.title ?? o.service_code,
     base: p.base,
-    days: p.escalationDays,
-    surcharge: p.escalation,
-    total: p.total,
+    days,
+    surcharge: Math.max(0, Math.round((paidTotal - p.base - kop / 100) * 100) / 100),
+    kopecks: kop,
+    total: paidTotal,
     paidAt: new Date(o.paid_at ?? Date.now()),
     recipientName: cfg.name,
     recipientPhone: cfg.phone,
@@ -48,7 +54,7 @@ const FONT_PATH = `${process.env.DATA_DIR || "/data"}/DejaVuSans.ttf`;
 const FONT_FALLBACK = new URL("../assets/DejaVuSans.ttf", import.meta.url).pathname;
 
 export async function buildReceiptPdf(d: ReceiptData): Promise<Uint8Array> {
-  const money = (n: number) => n.toLocaleString("ru-RU") + " ₽";
+  const money = (n: number) => moneyFmt(n);
   const doc = new PDFDocument({ size: "A4", margin: 50 });
   const chunks: Buffer[] = [];
   const done = new Promise<Buffer>((resolve, reject) => {
@@ -81,6 +87,7 @@ export async function buildReceiptPdf(d: ReceiptData): Promise<Uint8Array> {
   row("Услуга", d.serviceTitle);
   row("Стоимость", money(d.base));
   if (d.surcharge > 0) row(`Доплата за ожидание (${d.days} дн.)`, money(d.surcharge));
+  if (d.kopecks > 0) row("Код платежа (копейки)", `${d.kopecks} коп.`);
   row("Итого", money(d.total));
 
   doc.moveDown(0.4);
@@ -104,13 +111,14 @@ export async function buildReceiptPdf(d: ReceiptData): Promise<Uint8Array> {
 }
 
 export function receiptText(d: ReceiptData): string {
-  const money = (n: number) => n.toLocaleString("ru-RU") + " ₽";
+  const money = (n: number) => moneyFmt(n);
   const rows = [
     `✔ Чек по заказу #${d.orderId}`,
     `Услуга: ${d.serviceTitle}`,
     `Стоимость: ${money(d.base)}`,
   ];
   if (d.surcharge > 0) rows.push(`Доплата за ожидание (${d.days} дн.): ${money(d.surcharge)}`);
+  if (d.kopecks > 0) rows.push(`Код платежа: ${d.kopecks} коп.`);
   rows.push(
     `Итого: ${money(d.total)}`,
     `Получатель: ${d.recipientName}`,

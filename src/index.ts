@@ -1,5 +1,5 @@
-import { Bot, InputFile } from "grammy";
 import { appendFileSync } from "node:fs";
+import { Bot, InputFile } from "grammy";
 import { Hono } from "hono";
 import { serve } from "@hono/node-server";
 import { SERVICES, findService, servicesByCategory, detectOutOfScope, detectCategory, DISCLAIMER, ESCALATION_PER_DAY, CATEGORY_TITLES, type Category } from "./catalog";
@@ -12,7 +12,8 @@ import { downloadTelegramFile, toMp3, extractAudio, extractFrames, extractTextFr
 import { mainKeyboard, serviceCard, priceList, categoryKeyboard, serviceKeyboard, languageKeyboard, cabinetKeyboard, areaKeyboard } from "./texts";
 import { startFlow, getFlow, clearFlow, saveAnswers } from "./state";
 import { splitText } from "./split";
-import { findPayment, markMatched, parseStatementFile, addStatement, statementSummary } from "./statement";
+import { findPayment, findPaymentForOrder, markMatched, parseStatementFile, addStatement, statementSummary } from "./statement";
+import { priceForOrder, waitingDays, payableTotal, moneyFmt, quotedTotal } from "./pricing";
 import { receiptData, buildReceiptPdf, receiptText } from "./receipt";
 import { detectKind, looksLikeStatement, buildRequestText, clipForBrief, RECOGNIZE_FAILED, IMAGE_FAILED } from "./incoming";
 import {
@@ -49,7 +50,14 @@ import {
 import { pickImage, pickArea } from "./promo";
 import { fiscalStatusText, fiscalSmsStart, fiscalSmsCode, registerOrderReceipt } from "./fiscal";
 import { lawyerSystem, loadHistory, saveTurn, historyText } from "./lawyer";
-import { normsPrompt, citationWarning, citationFixPrompt, unverifiedCitations } from "./lawbase";
+import {
+  normsPrompt,
+  citationWarning,
+  citationFixPrompt,
+  duplicateFixPrompt,
+  duplicateCitations,
+  unverifiedCitations,
+} from "./lawbase";
 import { sanitizePost } from "./posttext";
 
 /** Идея, которую бот предложил Анне и ждёт подтверждения. */
@@ -130,7 +138,7 @@ const app = new Hono();
 
 /* ---------- helpers ---------- */
 
-const money = (n: number) => n.toLocaleString("ru-RU") + " ₽";
+const money = (n: number) => moneyFmt(n);
 
 function userLang(userId: number): Lang {
   const v = kvGet(`lang:${userId}`);
@@ -258,8 +266,9 @@ async function beginService(chatId: number, userId: number, username: string, co
     await askQuestion(chatId, userId, lang);
     return;
   }
+  const payable = payableTotal(order);
   const warn = await localized(
-    `\n\n⚠️ Если оплата не поступит сегодня, цена вырастет на ${ESCALATION_PER_DAY} ₽ за каждый полный день ожидания. Сейчас к оплате — ${money(svc.price)}.`,
+    `\n\n⚠️ Если оплата не поступит сегодня, цена вырастет на ${ESCALATION_PER_DAY} ₽ за каждый полный день ожидания. Сейчас к оплате — ${money(payable)} (сумма с копейками — она уникальна, чтобы мы верно увидели ваш перевод).`,
     lang,
   );
   await sendLong(chatId, t(lang, "order_created", { id: order.id }) + warn + "\n\n" + serviceCard(code));
@@ -289,7 +298,7 @@ async function finishBrief(chatId: number, userId: number, lang: Lang) {
     await startWork(chatId, order.id);
     return;
   }
-  const total = order.base_price + Math.floor((Date.now() - order.created_at) / 86400000) * ESCALATION_PER_DAY;
+  const total = payableTotal(order);
   updateOrder(order.id, { status: "awaiting", price: total });
   const cfg = payConfig();
   const text = t(lang, "answers_done", {
@@ -318,18 +327,30 @@ async function checkPayment(chatId: number, userId: number, orderId: number, lan
     await sendReceipt(chatId, orderId);
     return;
   }
-  const total = order.base_price + Math.floor((Date.now() - order.created_at) / 86400000) * ESCALATION_PER_DAY;
-  const row = findPayment(total, order.created_at);
+  const total = payableTotal(order);
+  const row = findPaymentForOrder(order.base_price, total, order.created_at, ESCALATION_PER_DAY, order.kopecks ?? 0, order.id);
   if (!row) {
     await sendLong(chatId, t(lang, "paid_not_found", { sum: money(total) }));
+    await notifyAdmin(`⚠️ Клиент нажал «Я оплатил», но перевод на ${money(total)} по заказу #${orderId} не найден в выписке.`);
     return;
   }
   markMatched(row.id);
-  updateOrder(orderId, { paid_at: Date.now(), status: "paid", price: total });
+  updateOrder(orderId, { paid_at: Date.now(), status: "paid", price: row.amount });
   await sendLong(chatId, t(lang, "paid_ok"));
   await sendReceipt(chatId, orderId);
+  await notifyAdmin(`💰 Оплата по заказу #${orderId}: ${money(row.amount)} (услуга «${findService(order.service_code)?.title ?? order.service_code}», клиент ${order.username || "id" + order.user_id}).`);
   await startWork(chatId, orderId);
   await fiscalForOrder(orderId);
+}
+
+/** Уведомление Анны о событии по заказу: сумма и номер заказа. */
+async function notifyAdmin(text: string) {
+  if (!ADMIN_ID) return;
+  try {
+    await sendLong(ADMIN_ID, text);
+  } catch {
+    /* уведомление не критично */
+  }
 }
 
 async function sendReceipt(chatId: number, orderId: number) {
@@ -917,7 +938,11 @@ async function handleText(chatId: number, userId: number, username: string, text
         `Оформите услугу через меню «⚖️ Выбрать услугу» — и я сразу приступлю.`,
       lang,
     );
-    await sendLong(chatId, gate);
+    await sendLong(chatId, gate, {
+      reply_markup: {
+        inline_keyboard: [[{ text: "⚖️ Выбрать услугу", callback_data: "cat:__all" }]],
+      },
+    });
     return;
   }
 
@@ -932,15 +957,21 @@ async function handleText(chatId: number, userId: number, username: string, text
     answer = sanitizePost(res?.text || "");
     // перегенерация, если модель сослалась на непроверенные нормы
     const bad = unverifiedCitations(answer);
-    if (bad.length) {
+    const dups = duplicateCitations(answer);
+    if (bad.length || dups.length) {
       try {
         const fixed = await generateQuick(
-          sys + citationFixPrompt(bad),
+          sys + citationFixPrompt(bad) + duplicateFixPrompt(dups),
           historyText(turns) + "Вопрос клиента: " + text,
           60_000,
         );
         const cand = sanitizePost(fixed?.text || "");
-        if (unverifiedCitations(cand).length < bad.length) answer = cand;
+        if (
+          unverifiedCitations(cand).length < bad.length ||
+          (duplicateCitations(cand).length < dups.length && !unverifiedCitations(cand).length)
+        ) {
+          answer = cand;
+        }
       } catch (e) {
         console.error("lawyer regen", e);
       }
@@ -1059,14 +1090,15 @@ async function filePath(fileId: string): Promise<string> {
 
 async function sweepPayments() {
   for (const o of awaitingOrders()) {
-    const total = o.base_price + Math.floor((Date.now() - o.created_at) / 86400000) * ESCALATION_PER_DAY;
-    const row = findPayment(total, o.created_at);
+    const total = payableTotal(o);
+    const row = findPaymentForOrder(o.base_price, total, o.created_at, ESCALATION_PER_DAY, o.kopecks ?? 0, o.id);
     if (!row) continue;
     markMatched(row.id);
-    updateOrder(o.id, { paid_at: Date.now(), status: "paid", price: total });
+    updateOrder(o.id, { paid_at: Date.now(), status: "paid", price: row.amount });
     try {
       await sendLong(o.user_id, t(userLang(o.user_id), "paid_ok"));
       await sendReceipt(o.user_id, o.id);
+      await notifyAdmin(`💰 Оплата по заказу #${o.id}: ${money(row.amount)} (услуга «${findService(o.service_code)?.title ?? o.service_code}», клиент ${o.username || "id" + o.user_id}).`);
       await startWork(o.user_id, o.id);
       await fiscalForOrder(o.id);
     } catch {
@@ -1079,10 +1111,10 @@ async function remindUnpaid() {
   for (const o of openOrders()) {
     if (o.status !== "awaiting") continue;
     if (o.base_price <= 0) continue;
-    const days = Math.floor((Date.now() - o.created_at) / 86400000);
+    const days = waitingDays(o.created_at, Date.now());
     if (days < 1) continue;
     if (o.notified >= days) continue;
-    const total = o.base_price + days * ESCALATION_PER_DAY;
+    const total = payableTotal(o);
     try {
       await sendLong(o.user_id, t(userLang(o.user_id), "reminder", { id: o.id, per: String(ESCALATION_PER_DAY), sum: money(total) }));
       updateOrder(o.id, { notified: days });
@@ -1547,7 +1579,7 @@ app.get("/cron", async (c) => {
 try {
   await bot.init();
 } catch (e) {
-  console.error("bot.init", e);
+  console.error("[legal-bot] bot.init() не удался, продолжаю", e);
 }
 try {
   await bot.api.setMyCommands([
@@ -1591,9 +1623,7 @@ const POLLING = process.env.BOT_POLLING !== "0";
 // SKIP_DELETE_WEBHOOK=1 — не снимать вебхук (нужно, пока бот параллельно живёт на Spru).
 const SKIP_DELETE_WEBHOOK = process.env.SKIP_DELETE_WEBHOOK === "1";
 
-// Свой цикл опроса вместо grammY bot.start():
-// bot.start() внутри сам вызывает deleteWebhook, а нам нужно уметь НЕ трогать
-// вебхук живого бота на Spru (SKIP_DELETE_WEBHOOK=1).
+let shuttingDown = false;
 let pollOffset = 0;
 
 async function pollOnce(timeoutSec: number) {
@@ -1649,7 +1679,6 @@ async function startPolling() {
   }
 }
 
-let shuttingDown = false;
 async function shutdown(signal: string) {
   if (shuttingDown) return;
   shuttingDown = true;
@@ -1677,3 +1706,4 @@ process.on("SIGINT", () => void shutdown("SIGINT"));
 if (POLLING) {
   void startPolling();
 }
+

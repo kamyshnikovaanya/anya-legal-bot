@@ -199,12 +199,20 @@ export type FoundCite = {
 
 type AliasHit = { group: ActGroup; variant: ActVariant | null; start: number; end: number };
 
+/** Приводит текст к сравнимому виду: тире и пробелы разных юникодов — в обычные. */
+export function normalizeText(text: string): string {
+  return text
+    .replace(/[\u2010-\u2015\u2212]/g, "-")
+    .replace(/\u00a0/g, " ")
+    .replace(/[\u201c\u201d\u201e\u201f\u00ab\u00bb]/g, '"');
+}
+
 function findAliasHits(text: string): AliasHit[] {
-  const low = text.toLowerCase();
+  const low = normalizeText(text).toLowerCase();
   const hits: AliasHit[] = [];
   for (const g of actRegistry()) {
     const push = (alias: string, variant: ActVariant | null) => {
-      const needle = alias.toLowerCase();
+      const needle = normalizeText(alias).toLowerCase();
       let idx = low.indexOf(needle);
       while (idx !== -1) {
         hits.push({ group: g, variant, start: idx, end: idx + alias.length });
@@ -293,6 +301,20 @@ export function extractCitations(text: string): FoundCite[] {
   return out;
 }
 
+/** Одинаковые нормы, повторённые в ответе (act+article+part), — дефект ответа. */
+export function duplicateCitations(text: string): FoundCite[] {
+  const cites = extractCitations(text);
+  const seen = new Map<string, FoundCite>();
+  const dups: FoundCite[] = [];
+  for (const c of cites) {
+    const key = `${c.act}|${c.article}|${c.point || ""}|${c.part || ""}`;
+    if (seen.has(key)) {
+      if (!dups.find((d) => `${d.act}|${d.article}|${d.point || ""}|${d.part || ""}` === key)) dups.push(c);
+    } else seen.set(key, c);
+  }
+  return dups;
+}
+
 /** Проверяет одну ссылку по базе. */
 function checkCite(c: FoundCite, base: Norm[]): boolean {
   const cands = base.filter(
@@ -315,20 +337,79 @@ export function unverifiedCitations(text: string): FoundCite[] {
   return cites.filter((c) => !checkCite(c, base));
 }
 
+/** Тематические маршруты: по ключевым словам вопроса отбираем «свой» акт. */
+const TOPIC_ACT_PATTERNS: [string[], RegExp][] = [
+  // Трудовое право
+  [
+    ["ТК РФ", "ГК РФ"],
+    /зарплат|удержан|удержал|удержани|недостач|работав|работник|увольн|уволил|сокращен|сокращени|выходн|пособи|трудов|стаж|график|отпуск|больнич|дисциплин|принима/i,
+  ],
+  // Защита прав потребителей
+  [
+    ["Закон РФ № 2300-1"],
+    /бракован|ненадлежащ|гарантийн|потребител|магазин|продавец|продавцу|ремонт|верну(ть|л)|возврат денег|качество товара/i,
+  ],
+  // Наследство
+  [
+    ["ГК РФ"],
+    /завещани|наслед| наследник|унаслед|вклад в наслед/i,
+  ],
+  // Кредиты и займы
+  [
+    ["Закон РФ № 2300-1", "ФЗ № 353-ФЗ", "ГК РФ"],
+    /кредит|займ|заём|микрозайм|рассрочк|просрочк/i,
+  ],
+];
+
 /** Подбирает нормы из базы по словам вопроса. */
-export function relevantNorms(question: string, limit = 12): Norm[] {
+export function relevantNorms(question: string, limit = 16): Norm[] {
   const base = loadLawbase();
   const q = question.toLowerCase();
   const words = q.split(/[^а-яёa-z0-9]+/).filter((w) => w.length > 3);
-  const scored = base.map((n) => {
+  // Совпадение по началу слова (стемминг без библиотеки): «удержал» → «удержани».
+  const stem = (w: string) => w.slice(0, Math.max(4, Math.min(6, w.length)));
+  // Тематический фильтр: если вопрос явно про труд/потребителя/наследство/кредиты,
+  // ограничиваем поиск соответствующими актами, чтобы в список не попали нормы из других сфер.
+  let pool = base;
+  for (const [acts, re] of TOPIC_ACT_PATTERNS) {
+    if (!re.test(q)) continue;
+    const subset = base.filter((n) => acts.includes(n.short));
+    if (subset.length >= 4) { pool = subset; break; }
+  }
+  const scored = pool.map((n) => {
     const hay = `${n.act} ${n.short} ${n.text} ${n.heading || ""} ${n.article}`.toLowerCase();
     let s = 0;
-    for (const w of words) if (hay.includes(w)) s += 1;
-    return { n, s };
+    let head = 0;
+    const h = (n.heading || "").toLowerCase();
+    for (const w of words) {
+      if (hay.includes(w)) s += 1;
+      else if (hay.includes(stem(w))) s += 0.6;
+      // Приоритет у норм, в заголовке которых есть слово запроса (это про суть вопроса).
+      if (h.includes(w)) { head += 1; s += 1.2; }
+      else if (h.includes(stem(w))) { head += 1; s += 0.9; }
+    }
+    return { n, s, head };
   });
   scored.sort((a, b) => b.s - a.s);
-  const top = scored.filter((x) => x.s > 0).slice(0, limit).map((x) => x.n);
-  return top.length ? top : base.slice(0, limit);
+  // Слабые совпадения (только в тексте, не в заголовке) отбрасываем — иначе в список
+  // попадают случайные нормы (например, Семейный кодекс про «доходы»).
+  // Сначала — нормы, где слово вопроса попало в ЗАГОЛОВОК статьи: это про суть вопроса.
+  const headed = scored.filter((x) => x.head >= 1).sort((a, b) => b.s - a.s);
+  // Совпадение только по тексту (без заголовка) — берём лишь при явном совпадении слова.
+  const rest = scored.filter((x) => x.head < 1 && x.s >= 1).sort((a, b) => b.s - a.s);
+  const picked: Norm[] = [];
+  const perAct = new Map<string, number>();
+  const maxPerAct = 5; // один акт не должен забивать весь список
+  for (const x of headed.concat(rest)) {
+    if (picked.length >= limit) break;
+    if (x.s < 1) continue;
+    const key = x.n.short;
+    const cnt = perAct.get(key) || 0;
+    if (cnt >= maxPerAct) continue;
+    perAct.set(key, cnt + 1);
+    picked.push(x.n);
+  }
+  return picked.length ? picked : base.slice(0, limit);
 }
 
 /** Строка с полными реквизитами нормы. */
@@ -373,6 +454,18 @@ export function citationFixPrompt(bad: FoundCite[]): string {
     `Убери их или замени на нормы из списка выше. Если подходящей нормы в списке нет — напиши ` +
     `«точную ссылку уточню по официальному тексту» и дай официальный поиск ` +
     `https://pravo.gov.ru/proxy/ips/? и поиск КонсультантПлюс https://www.consultant.ru/search/?q= .`
+  );
+}
+
+/** Подсказка для перегенерации: в ответе повторяются одни и те же нормы. */
+export function duplicateFixPrompt(dups: FoundCite[]): string {
+  if (!dups.length) return "";
+  const uniq = [
+    ...new Set(dups.map((b) => `${b.act}${b.article ? `, ст. ${b.article}` : ""}`)),
+  ];
+  return (
+    `\n\nВНИМАНИЕ: в предыдущем ответе одни и те же нормы повторены несколько раз (${uniq.join("; ")}). ` +
+    `Каждую норму укажи РОВНО ОДИН РАЗ, без повторов и пометок «(повтор)». `
   );
 }
 

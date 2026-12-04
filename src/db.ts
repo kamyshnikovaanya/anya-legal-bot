@@ -22,6 +22,11 @@ db.exec(`CREATE TABLE IF NOT EXISTS orders (
   notified INTEGER NOT NULL DEFAULT 0,
   work_notified INTEGER NOT NULL DEFAULT 0
 );`);
+try {
+  db.exec("ALTER TABLE orders ADD COLUMN kopecks INTEGER NOT NULL DEFAULT 0");
+} catch {
+  /* колонка уже есть */
+}
 db.exec(`CREATE TABLE IF NOT EXISTS kv (
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL
@@ -44,6 +49,8 @@ export type Order = {
   status: string;
   base_price: number;
   price: number;
+  /** Уникальная часть суммы к оплате (1..99 копеек) — чтобы платежи различались. */
+  kopecks: number;
   created_at: number;
   paid_at: number | null;
   deadline_at: number | null;
@@ -51,6 +58,24 @@ export type Order = {
   notified: number;
   work_notified: number;
 };
+
+/**
+ * Уникальная копеечная часть суммы заказа: порядковый номер заказа за день (1..99).
+ * Клиент платит базу + рост + эти копейки — по сумме платёж однозначно определяется,
+ * и два клиента с одинаковой услугой не «съедают» платёж друг друга.
+ */
+export function nextKopecks(createdAt: number): number {
+  const d = new Date(createdAt);
+  d.setHours(0, 0, 0, 0);
+  const from = d.getTime();
+  const to = from + 86400000;
+  const used = db
+    .query("SELECT kopecks FROM orders WHERE created_at>=? AND created_at<? AND kopecks>0")
+    .all(from, to) as { kopecks: number }[];
+  const taken = new Set(used.map((r) => r.kopecks));
+  for (let n = 1; n <= 99; n++) if (!taken.has(n)) return n;
+  return 99;
+}
 
 export function createOrder(
   userId: number,
@@ -60,9 +85,11 @@ export function createOrder(
   lang: string,
   createdAt?: number,
 ): Order {
+  const ts = createdAt ?? Date.now();
+  const kopecks = basePrice > 0 ? nextKopecks(ts) : 0;
   db.prepare(
-    "INSERT INTO orders (user_id, username, service_code, lang, answers, status, base_price, price, created_at) VALUES (?,?,?,?,?,?,?,?,?)"
-  ).run(userId, username, code, lang, "{}", "draft", basePrice, basePrice, createdAt ?? Date.now());
+    "INSERT INTO orders (user_id, username, service_code, lang, answers, status, base_price, price, created_at, kopecks) VALUES (?,?,?,?,?,?,?,?,?,?)"
+  ).run(userId, username, code, lang, "{}", "draft", basePrice, basePrice, ts, kopecks);
   return getOrderByUser(userId)!;
 }
 

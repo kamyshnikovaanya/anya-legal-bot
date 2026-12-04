@@ -47,7 +47,7 @@ export function paymentLine(sum: number): string {
 }
 
 const RU_WORDS = ["напишите", "зарплату", "зарплата", "работ", "договор", "претензия", "жалоба", "банк", "счёт", "счет", "консультация", "помощь", "спасибо", "привет", "документ"];
-const BE_WORDS = ["права", "дакумент", "кансультацыя", "калёк", "калек", "плацеж", "сумка", "дзяржава", "суд", "прыём"];
+const BE_WORDS = ["права", "дакумент", "дакументы", "кансультацыя", "калёк", "калек", "плацеж", "плацёж", "сумка", "дзяржава", "прыём", "прыёмная", "атрымаў", "атрымала", "атрымаць", "зарабляю", "работнік", "работніца", "праца", "падатковы", "дзяржаўны", "дзеянка", "трымальнік", "абавязковак", "спамойваць", "кабелі"];
 const EN_WORDS = ["hello", "please", "contract", "payment", "help", "thanks", "question", "lawyer", "legal", "document", "consultation", "how much"];
 const DE_WORDS = ["hallo", "bitte", "vertrag", "zahlung", "danke", "frage", "anwalt", "rechtsberatung", "dokument", "beratung", "wie viel"];
 const FR_WORDS = ["bonjour", "merci", "contrat", "paiement", "aide", "question", "avocat", "juridique", "document", "consultation", "combien"];
@@ -74,12 +74,12 @@ export function detectLanguage(text: string): DetectResult {
 
   if (cyr / total > 0.3) {
     const low = t.toLowerCase();
-    // Белорусский: характерные слова и формы.
-    const beHits = BE_WORDS.filter((w) => low.includes(w)).length;
-    if (beHits > 0) return { lang: "be", confident: true };
-    // Украинский — отличаем от русского.
-    const ukWords = ["привіт", "заява", "договір", "що", "якщо", "від", "для", "будь ласка", "документ"];
+    // Украинский — отличаем от русского и белорусского.
+    const ukWords = ["привіт", "заява", "договір", "що", "якщо", "від", "для", "будь ласка", "документ", "робітник", "зарплата", "працюю"];
     if (ukWords.some((w) => low.includes(w))) return { lang: "other", confident: true };
+    // Белорусский: характерные слова и формы, а также буква «ў».
+    const beHits = BE_WORDS.filter((w) => low.includes(w)).length;
+    if (beHits > 0 || /[ў]/i.test(t)) return { lang: "be", confident: true };
     const ruHits = RU_WORDS.filter((w) => low.includes(w)).length;
     return { lang: "ru", confident: ruHits > 0 };
   }
