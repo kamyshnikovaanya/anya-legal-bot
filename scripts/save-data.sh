@@ -3,7 +3,7 @@
 # В ветку кладётся только зашифрованный снимок базы (данные клиентов не видны).
 # Только обычный push (fast-forward). НИКОГДА не используется push --force:
 # история ветки bot-data не переписывается.
-set -euo pipefail
+set -uo pipefail
 . "$(dirname "$0")/common.sh"
 
 [ -d "$BOT_DATA_REPO/.git" ] || { log "нет клона $DATA_BRANCH — снимок пропущен"; exit 0; }
@@ -34,15 +34,43 @@ if [ ! -s "$tmp/legal-bot.sqlite" ]; then
   exit 0
 fi
 
+# Счётчики для лога.
+counts() {
+  if command -v sqlite3 >/dev/null 2>&1; then
+    echo "заказов=$(sqlite3 "$1" 'select count(*) from orders' 2>/dev/null || echo '?'), kv=$(sqlite3 "$1" 'select count(*) from kv' 2>/dev/null || echo '?')"
+  else
+    echo "счётчики недоступны (нет sqlite3)"
+  fi
+}
+
 # Страховка: пустую базу нельзя заливать в bot-data, иначе потеряются данные.
-tables="$(sqlite3 "$tmp/legal-bot.sqlite" ".tables" 2>/dev/null || true)"
+tables=""
+if command -v sqlite3 >/dev/null 2>&1; then
+  tables="$(sqlite3 "$tmp/legal-bot.sqlite" ".tables" 2>/dev/null || true)"
+elif command -v bun >/dev/null 2>&1; then
+  tables="$(bun -e 'import { Database } from "bun:sqlite";
+    const d = new Database(process.argv[1]!, { readonly: true });
+    const rows = d.query("select name from sqlite_master where type=\"table\"").all();
+    console.log(rows.map((r: any) => r.name).join(" "));
+    d.close();' "$tmp/legal-bot.sqlite" 2>/dev/null || true)"
+fi
 if [ -z "${tables// }" ]; then
   log "база пустая (нет таблиц) — снимок НЕ отправляю, чтобы не затереть данные"
   exit 0
 fi
+log "снимок базы: таблицы [$(echo "$tables" | tr '\n' ' ')], $(counts "$tmp/legal-bot.sqlite")"
 
 tar czf "$tmp/snapshot.tgz" -C "$tmp" legal-bot.sqlite
-encrypt_file "$tmp/snapshot.tgz" "$tmp/$SNAPSHOT_FILE"
+if [ ! -s "$tmp/snapshot.tgz" ]; then
+  log "tar не собрал архив — снимок пропущен"
+  exit 0
+fi
+encrypt_file "$tmp/snapshot.tgz" "$tmp/$SNAPSHOT_FILE" || { log "шифрование не удалось — снимок пропущен"; exit 0; }
+
+if [ "${DRY_RUN:-0}" = "1" ]; then
+  log "режим проверки (DRY_RUN=1): снимок собран, шифрование OK, $(wc -c < "$tmp/$SNAPSHOT_FILE") байт — в ветку не отправляю"
+  exit 0
+fi
 
 mkdir -p "$BOT_DATA_REPO/data"
 cp -f "$tmp/$SNAPSHOT_FILE" "$BOT_DATA_REPO/data/$SNAPSHOT_FILE"
@@ -63,7 +91,7 @@ while [ $attempt -lt 3 ]; do
   git -c user.name="legal-bot" -c user.email="legal-bot@users.noreply.github.com" \
     commit -m "data snapshot $(date -u +%Y-%m-%dT%H:%M:%SZ)" >/dev/null
   if git push origin "HEAD:$DATA_BRANCH"; then
-    log "снимок отправлен в $DATA_BRANCH"
+    log "снимок отправлен в $DATA_BRANCH ($(wc -c < "$BOT_DATA_REPO/data/$SNAPSHOT_FILE") байт, sha $(git rev-parse --short HEAD))"
     exit 0
   fi
   log "push отклонён (ветка обновилась или мелкий клон), повтор $attempt/3"

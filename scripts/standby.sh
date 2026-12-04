@@ -19,6 +19,12 @@ fi
 log "файлов в $DATA_DIR: $(find "$DATA_DIR" -type f 2>/dev/null | wc -l)"
 log "база: $([ -f "$DATA_DIR/legal-bot.sqlite" ] && echo есть || echo нет)"
 log "ассеты готовы, снимок данных: $([ -d "$DATA_DIR/pool" ] && echo да || echo нет)"
+db="$DATA_DIR/legal-bot.sqlite"
+if [ -f "$db" ]; then
+  log "база: $(wc -c < "$db") байт, заказов=$(sqlite3 "$db" 'select count(*) from orders' 2>/dev/null || echo '?'), kv=$(sqlite3 "$db" 'select count(*) from kv' 2>/dev/null || echo '?')"
+else
+  log "база не найдена в $db"
+fi
 
 # Немного ждём, чтобы job честно отработал и был зелёным (Actions не любит мгновенные job'ы).
 log "жду 120 с и завершаю job"
