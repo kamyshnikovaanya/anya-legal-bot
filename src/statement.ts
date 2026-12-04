@@ -100,13 +100,17 @@ export function findPaymentForOrder(
     for (const hit of cands) {
       if (kop === 0) return hit;
       const devKop = cents(hit.amount) - cents(base) - Math.round(days * step * 100);
-      if (devKop < 1 || devKop > 99) return hit;
-      const other = db
-        .query(
-          "SELECT id FROM orders WHERE kopecks=? AND id<>? AND paid_at IS NULL LIMIT 1",
-        )
-        .get(devKop, orderId) as { id: number } | null;
-      if (!other) return hit;
+      // Копейки платежа отличаются от копеек заказа: такое отклонение допускаем,
+      // только если эти копейки не принадлежат другому неоплаченному заказу.
+      if (devKop >= 1 && devKop <= 99) {
+        const other = db
+          .query(
+            "SELECT id FROM orders WHERE kopecks=? AND id<>? AND paid_at IS NULL LIMIT 1",
+          )
+          .get(devKop, orderId) as { id: number } | null;
+        if (other) continue;
+      }
+      return hit;
     }
   }
   return null;

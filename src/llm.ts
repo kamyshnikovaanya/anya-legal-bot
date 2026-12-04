@@ -257,11 +257,12 @@ export async function describeImage(base64: string, prompt?: string): Promise<st
 export async function detectLanguageLLM(text: string): Promise<string> {
   const t = (text || "").trim().slice(0, 400);
   if (!t) return "ru";
+  // Язык любой: код ISO 639-1 (it, pt, pl, tr, ja, ko, he, uk, vi, nl, sv, cs, el, he...).
   const r = await generate(
-    "Определи язык сообщения. Ответь одним кодом из списка: ru, be, en, de, fr, es, zh, ar. Ничего больше не пиши.",
-    t
+    "Определи язык сообщения. Ответь одним кодом языка ISO 639-1 (например ru, be, en, de, fr, es, zh, ar, it, pt, pl, tr, uk, ja, ko, he, vi, nl, sv, cs, el, ro, hu, id, th, hi, ur, fa). Ничего больше не пиши. Если язык русский — ru, белорусский — be.",
+    t,
   );
-  const m = (r.text || "").toLowerCase().match(/\b(ru|be|en|de|fr|es|zh|ar)\b/);
+  const m = (r.text || "").toLowerCase().trim().match(/\b([a-z]{2,3})\b/);
   return m ? m[1] : "ru";
 }
 

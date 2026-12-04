@@ -22,6 +22,8 @@ export type Norm = {
   text: string;
   heading?: string;
   aliases?: string[];
+  /** Рабочая ссылка на официальный/открытый текст нормы (pravo.gov.ru, ГАРАНТ, КонсультантПлюс). */
+  url?: string;
 };
 
 const DATA_DIR = process.env.DATA_DIR || "/data";
@@ -304,9 +306,22 @@ export function extractCitations(text: string): FoundCite[] {
   return out;
 }
 
+/**
+ * Блок «Правовое обоснование» в ответе: дубли норм считаем именно в нём.
+ * Повторное упоминание статьи в плане действий или в перечне документов —
+ * это не дубль нормы, а нормальная ссылка на шаг.
+ */
+export function basisBlock(text: string): string {
+  const start = text.search(/правовое\s+обоснован|правова\s+основн|legal\s+basis|правові\s+підстав/i);
+  if (start === -1) return text;
+  const rest = text.slice(start);
+  const end = rest.search(/\n\s*\n\s*(пошагов|пошагово|крок|step|plan|план\s+действ)/i);
+  return end === -1 ? rest : rest.slice(0, end);
+}
+
 /** Одинаковые нормы, повторённые в ответе (act+article+part), — дефект ответа. */
 export function duplicateCitations(text: string): FoundCite[] {
-  const cites = extractCitations(text);
+  const cites = extractCitations(basisBlock(text));
   const seen = new Map<string, FoundCite>();
   const dups: FoundCite[] = [];
   for (const c of cites) {
@@ -555,6 +570,180 @@ export function duplicateFixPrompt(dups: FoundCite[]): string {
     `\n\nВНИМАНИЕ: в предыдущем ответе одни и те же нормы повторены несколько раз (${uniq.join("; ")}). ` +
     `Каждую норму укажи РОВНО ОДИН РАЗ, без повторов и пометок «(повтор)». `
   );
+}
+
+/* ------------------------------------------------------------------ */
+/* Рабочие ссылки на тексты норм                                        */
+/* ------------------------------------------------------------------ */
+
+/** Официальный поиск на портале pravo.gov.ru. */
+export const PRAVO_SEARCH = "https://pravo.gov.ru/proxy/ips/?";
+/** Поиск КонсультантПлюс по запросу. */
+export const CONSULTANT_SEARCH = "https://www.consultant.ru/search/?q=";
+
+/** Находит норму базы, соответствующую ссылке из текста. */
+function findNorm(c: FoundCite, base: Norm[]): Norm | undefined {
+  const cands = base.filter(
+    (n) =>
+      n.short === c.act &&
+      (c.article ? n.article === c.article : !!c.point && n.point === c.point),
+  );
+  if (!cands.length) return undefined;
+  const byPart = cands.filter((n) => c.part && n.part === c.part);
+  return byPart[0] || cands[0];
+}
+
+type CiteSpan = {
+  cite: FoundCite;
+  /** Конец упоминания статьи/пункта в тексте. */
+  end: number;
+};
+
+/**
+ * Ссылки из текста вместе с позициями, чтобы вставить адрес рядом с цитатой.
+ */
+function citeSpans(text: string): CiteSpan[] {
+  const out: CiteSpan[] = [];
+  const hits = findAliasHits(text);
+  const mentions = findMentions(text);
+  if (!hits.length) return out;
+  for (const mn of mentions) {
+    let best: AliasHit | null = null;
+    let bestDist = Infinity;
+    for (const h of hits) {
+      const dist = mn.start >= h.end ? mn.start - h.end : h.start >= mn.end ? h.start - mn.end : 0;
+      if (dist > 120) continue;
+      if (dist < bestDist) {
+        best = h;
+        bestDist = dist;
+      }
+    }
+    if (!best) continue;
+    const h = best;
+    let part = h.variant?.part || "";
+    if (!part) {
+      const near = text.slice(Math.max(0, mn.start - 60), mn.end + 20);
+      const ch = near.match(/ч\.?\s*(\d+)/u);
+      if (ch) part = ch[1];
+    }
+    const actExact = h.variant?.act || "";
+    const actName = h.variant ? h.variant.act : h.group.variants[0].act;
+    const cite: FoundCite =
+      mn.kind === "article"
+        ? { act: h.group.short, actName, actExact, article: mn.num, part, raw: "" }
+        : { act: h.group.short, actName, actExact, article: "", point: mn.num, raw: "" };
+    out.push({ cite, end: mn.end });
+  }
+  return out;
+}
+
+/** Полные реквизиты акта из базы: название, дата, номер. */
+function actRequisites(n: Norm): string {
+  return n.act;
+}
+
+/**
+ * Добавляет к ответу рабочие ссылки рядом с каждой цитатой нормы.
+ *
+ * Ссылки берутся ТОЛЬКО из базы (assets/lawbase.json), где они сверены
+ * с официальным/открытым текстом. Если точной ссылки на статью нет —
+ * даётся ссылка на официальный поиск pravo.gov.ru, а не случайный адрес.
+ *
+ * Вставка делается так, чтобы текст остался проверяемым: ссылки не должны
+ * ломать сверку цитат с базой (0 неподтверждённых, 0 дублей).
+ */
+export function attachSources(answer: string): string {
+  const base = loadLawbase();
+  if (!base.length) return answer;
+  const spans = citeSpans(answer);
+  if (!spans.length) return answer;
+
+  // Вариант 1: ссылка + недостающие реквизиты акта рядом с цитатой + блок «Источники».
+  // Вариант 2: только ссылка (если реквизиты ломают сверку цитат).
+  const withRequisites = buildLinked(answer, spans, base, true);
+  if (clean(withRequisites)) return withRequisites;
+  const linksOnly = buildLinked(answer, spans, base, false);
+  if (clean(linksOnly)) return linksOnly;
+  return answer;
+}
+
+/**
+ * Блок «Источники»: полные реквизиты актов и рабочие ссылки на их тексты.
+ * Номера статей здесь не повторяются — иначе сверка сочтёт норму дублем.
+ */
+export function sourcesBlock(answer: string): string {
+  const base = loadLawbase();
+  if (!base.length) return "";
+  const lines: string[] = [];
+  const seen = new Set<string>();
+  for (const sp of citeSpans(answer)) {
+    const n = findNorm(sp.cite, base);
+    if (!n) continue;
+    const key = `${n.act}|${n.url || ""}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    lines.push(`• ${n.act}${n.url ? ` — ${n.url}` : ` — ${PRAVO_SEARCH}`}`);
+  }
+  if (!lines.length) return "";
+  return `\n\nИсточники (полные реквизиты и рабочие ссылки):\n${lines.join("\n")}`;
+}
+
+/** Ссылка должна быть рядом с цитатой; реквизиты добавляем, только если их нет рядом. */
+function buildLinked(answer: string, spans: CiteSpan[], base: Norm[], withReq: boolean): string {
+  const inserts: { pos: number; text: string }[] = [];
+  const seen = new Set<string>();
+  for (const sp of spans) {
+    const n = findNorm(sp.cite, base);
+    if (!n) continue;
+    const key = `${n.short}|${n.article}|${n.point || ""}|${n.part || ""}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const url = n.url || PRAVO_SEARCH;
+    let text = ` — ${url}`;
+    if (withReq) {
+      const around = answer.slice(Math.max(0, sp.end - 200), sp.end + 80);
+      const hasDate = !!n.date && around.includes(n.date);
+      const hasNum = !!n.num && around.includes(n.num);
+      const hasPart = !n.part || around.includes(`ч. ${n.part}`) || around.includes(`часть ${n.part}`);
+      const req = [
+        !hasDate && n.date && `от ${n.date}`,
+        !hasNum && n.num && `№ ${n.num}`,
+        !hasPart && n.part && `ч. ${n.part}`,
+      ].filter(Boolean).join(" ");
+      if (req) text = ` (${req})` + text;
+    }
+    inserts.push({ pos: sp.end, text });
+  }
+  let out = answer;
+  for (const ins of inserts.sort((a, b) => b.pos - a.pos)) {
+    out = out.slice(0, ins.pos) + ins.text + out.slice(ins.pos);
+  }
+  return out;
+}
+
+/** Текст считается чистым, если в нём нет непроверенных, повторяющихся и выдуманных ссылок. */
+function clean(text: string): boolean {
+  return (
+    unverifiedCitations(text).length === 0 &&
+    duplicateCitations(text).length === 0 &&
+    inventedActs(text).length === 0
+  );
+}
+
+/**
+ * Финальная сборка ссылок для клиентского ответа:
+ * 1) рабочая ссылка на текст нормы — рядом с цитатой (attachSources);
+ * 2) блок «Источники» с полными реквизитами актов и ссылками (sourcesBlock);
+ * 3) если ни одной нормы в базе не нашлось — официальный поиск pravo.gov.ru.
+ *
+ * Ничего не выдумывается: адреса берутся только из assets/lawbase.json.
+ */
+export function withSources(answer: string): string {
+  const linked = attachSources(answer);
+  const block = sourcesBlock(linked);
+  if (block) return `${linked}${block}`;
+  if (linked.includes("pravo.gov.ru/proxy/ips")) return linked;
+  return `${linked}\n\nОфициальный поиск нормативных актов: ${PRAVO_SEARCH}`;
 }
 
 /** Дописывает к ответу предупреждение о ссылках, которых нет в проверенной базе. */

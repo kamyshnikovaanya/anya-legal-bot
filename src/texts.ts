@@ -17,6 +17,7 @@ export function mainKeyboard(admin = false): {
   rows.push(["⚖️ Выбрать услугу"]);
   for (let i = 0; i < cats.length; i += 2) rows.push(cats.slice(i, i + 2));
   rows.push(["💰 Все цены и правила"]);
+  rows.push(["🧮 Калькулятор цены"]);
   rows.push(["📋 Мои заказы"]);
   rows.push(["🌐 Язык", "👩‍⚖️ Обо мне"]);
   rows.push(["📢 Канал блога"]);

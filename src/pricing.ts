@@ -70,6 +70,49 @@ export function priceForOrder(order: OrderLike, now: number = Date.now()): Price
   };
 }
 
+export type CalcQuote = {
+  /** Базовая цена услуги (без роста). */
+  base: number;
+  /** Полные дни ожидания, заданные клиентом. */
+  days: number;
+  /** Начисленный рост за эти дни. */
+  escalation: number;
+  /** Итоговая сумма сегодня. */
+  total: number;
+  /** Итоговая сумма завтра (если не оплатить сегодня). */
+  tomorrow: number;
+  /** Разбивка суммы текстом. */
+  breakdown: string;
+  /** Предупреждение о росте цены. */
+  notice: string;
+};
+
+/**
+ * Калькулятор: услуга + сколько дней клиент уже ждёт.
+ * Сумма считается ТОЛЬКО через единые priceForOrder/payableTotal —
+ * отдельной формулы роста здесь нет, чтобы расхождений с заказами не было.
+ */
+export function calcQuote(base: number, days: number, now: number = Date.now()): CalcQuote {
+  const d = Math.max(0, Math.floor(days));
+  const order: OrderLike = {
+    base_price: base,
+    created_at: now - d * DAY,
+    status: "draft",
+    kopecks: 0,
+  };
+  const p = priceForOrder(order, now);
+  const tomorrow = payableTotal(order, now + DAY);
+  return {
+    base: p.base,
+    days: p.escalationDays,
+    escalation: p.escalation,
+    total: p.total,
+    tomorrow,
+    breakdown: formatBreakdown(p),
+    notice: escalationNotice(p.total),
+  };
+}
+
 /** Деньги с копейками: «5 000,37 ₽». */
 export function moneyFmt(n: number): string {
   const v = round2(n);
