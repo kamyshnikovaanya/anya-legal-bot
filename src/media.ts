@@ -2,6 +2,7 @@ import { existsSync } from "node:fs";
 import { mkdtempSync, readFileSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { inflateRawSync } from "node:zlib";
 import pdf from "pdf-parse/lib/pdf-parse.js";
 import * as XLSX from "xlsx";
 
@@ -110,7 +111,71 @@ export async function extractFrames(input: Buffer, count = 3, name = "video.mp4"
   }
 }
 
-/** Извлекает текст из документа: pdf, txt, csv, xlsx. */
+/**
+ * Минимальный распаковщик ZIP (docx — это zip-архив с XML внутри).
+ * Возвращает карту «имя файла → содержимое».
+ */
+export function unzipEntries(buf: Buffer): Map<string, Buffer> {
+  const out = new Map<string, Buffer>();
+  // Конец центрального каталога (EOCD).
+  let eocd = -1;
+  for (let i = buf.length - 22; i >= 0 && i > buf.length - 66000; i--) {
+    if (buf.readUInt32LE(i) === 0x06054b50) {
+      eocd = i;
+      break;
+    }
+  }
+  if (eocd === -1) return out;
+  const count = buf.readUInt16LE(eocd + 10);
+  let pos = buf.readUInt32LE(eocd + 16);
+  for (let n = 0; n < count && pos + 46 <= buf.length; n++) {
+    if (buf.readUInt32LE(pos) !== 0x02014b50) break;
+    const method = buf.readUInt16LE(pos + 10);
+    const compSize = buf.readUInt32LE(pos + 20);
+    const nameLen = buf.readUInt16LE(pos + 28);
+    const extraLen = buf.readUInt16LE(pos + 30);
+    const commentLen = buf.readUInt16LE(pos + 32);
+    const localOff = buf.readUInt32LE(pos + 42);
+    const name = buf.toString("utf8", pos + 46, pos + 46 + nameLen);
+    pos += 46 + nameLen + extraLen + commentLen;
+    if (localOff + 30 > buf.length) continue;
+    if (buf.readUInt32LE(localOff) !== 0x04034b50) continue;
+    const lNameLen = buf.readUInt16LE(localOff + 26);
+    const lExtraLen = buf.readUInt16LE(localOff + 28);
+    const dataStart = localOff + 30 + lNameLen + lExtraLen;
+    const data = buf.subarray(dataStart, dataStart + compSize);
+    try {
+      if (method === 0) out.set(name, Buffer.from(data));
+      else if (method === 8) out.set(name, inflateRawSync(data));
+    } catch {
+      /* повреждённая запись — пропускаем */
+    }
+  }
+  return out;
+}
+
+/** Текст из XML docx: склеиваем <w:t> и разрывы абзацев. */
+function docxText(xml: string): string {
+  const withBreaks = xml.replace(/<\/w:p>/g, "\n").replace(/<w:br[^>]*\/>/g, "\n");
+  const parts = withBreaks.match(/<w:t[^>]*>([\s\S]*?)<\/w:t>/g) || [];
+  const text = parts
+    .map((p) => p.replace(/<[^>]+>/g, ""))
+    .join("\u0001")
+    .replace(/&amp;/g, "&")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'");
+  return text
+    .replace(/\u0001/g, "\n")
+    .split("\n")
+    .map((l) => l.trim())
+    .filter((l) => l.length)
+    .join("\n")
+    .trim();
+}
+
+/** Извлекает текст из документа: pdf, docx, xlsx, txt, csv. */
 export async function extractTextFromFile(filename: string, buf: Buffer): Promise<string> {
   const name = (filename || "").toLowerCase();
   if (name.endsWith(".pdf")) {
@@ -132,17 +197,21 @@ export async function extractTextFromFile(filename: string, buf: Buffer): Promis
     }
   }
   if (name.endsWith(".docx")) {
-    // Извлекаем видимый текст из XML-частей docx.
     try {
-      const s = buf.toString("latin1");
+      const zip = unzipEntries(buf);
+      const doc = zip.get("word/document.xml");
+      if (doc) {
+        const t = docxText(doc.toString("utf8"));
+        if (t) return t;
+      }
+      // Запасной путь: некоторые файлы приходят без сжатия или с другой структурой.
+      const s = buf.toString("utf8");
       const parts = s.match(/<w:t[^>]*>([\s\S]*?)<\/w:t>/g) || [];
-      return parts
-        .map((p) => p.replace(/<[^>]+>/g, ""))
-        .join(" ")
-        .trim();
+      if (parts.length) return docxText(s);
     } catch {
       return "";
     }
+    return "";
   }
   return buf.toString("utf8").trim();
 }
