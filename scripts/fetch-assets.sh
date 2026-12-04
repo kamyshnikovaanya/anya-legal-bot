@@ -4,27 +4,19 @@
 #   1) ветка bot-data (восстанавливается restore-data.sh);
 #   2) каталог assets/ в этом репозитории;
 #   3) статическое хранилище ASSETS_URL (https://anya-legal-bot-assets.spru.site).
-# Ничего не удаляет: уже скачанные файлы не перезаписываются.
+# Уже скачанные файлы не перезаписываются, если их контрольная сумма совпадает.
 set -uo pipefail
 . "$(dirname "$0")/common.sh"
 
 ASSETS_URL="${ASSETS_URL:-https://anya-legal-bot-assets.spru.site}"
 REPO_ASSETS="assets"
-
-need=0
-for item in anna.jpg anna_bio.jpg pool pool2 areas3d profile fonts; do
-  if [ ! -e "$DATA_DIR/$item" ]; then need=1; fi
-done
-if [ "$need" = "0" ]; then
-  log "ассеты в $DATA_DIR уже на месте"
-  exit 0
-fi
+ITEMS="anna.jpg anna_bio.jpg pool pool2 areas3d profile fonts"
 
 mkdir -p "$DATA_DIR"
 
 copy_from_repo() {
   [ -d "$REPO_ASSETS" ] || return 0
-  for item in anna.jpg anna_bio.jpg pool pool2 areas3d profile fonts; do
+  for item in $ITEMS; do
     if [ -e "$REPO_ASSETS/$item" ] && [ ! -e "$DATA_DIR/$item" ]; then
       cp -a "$REPO_ASSETS/$item" "$DATA_DIR/$item" && log "из репозитория: $item"
     fi
@@ -38,20 +30,18 @@ copy_from_repo() {
 
 copy_from_repo
 
-# Чего не хватило — добираем из внешнего хранилища по манифесту.
-missing=0
-for item in anna.jpg anna_bio.jpg pool pool2 areas3d profile fonts; do
-  [ -e "$DATA_DIR/$item" ] || missing=1
-done
-
-if [ "$missing" = "1" ]; then
-  log "часть ассетов отсутствует — беру из $ASSETS_URL"
-  manifest=$(mktemp)
-  if curl -fsS "$ASSETS_URL/manifest.json" -o "$manifest"; then
-    python3 - "$manifest" "$ASSETS_URL" "$DATA_DIR" <<'PY'
-import json, os, sys, hashlib, urllib.request
+# Добираем из внешнего хранилища по манифесту: всё, чего нет или чья сумма устарела.
+log "сверяю ассеты с манифестом $ASSETS_URL"
+manifest="$(mktemp)"
+if curl -fsS "$ASSETS_URL/manifest.json" -o "$manifest"; then
+  python3 - "$manifest" "$ASSETS_URL" "$DATA_DIR" <<'PY'
+import json, os, sys, hashlib, urllib.request, shutil
 manifest, base, data_dir = sys.argv[1], sys.argv[2], sys.argv[3]
-files = json.load(open(manifest))["files"]
+try:
+    files = json.load(open(manifest))["files"]
+except Exception as e:
+    print(f"[assets] манифест не прочитан ({e}) — пропускаю внешние ассеты")
+    files = []
 for f in files:
     rel = f["path"]
     dest = os.path.join(data_dir, rel)
@@ -83,15 +73,12 @@ if not os.path.exists(lb):
 src = os.path.join(data_dir, "fonts", "DejaVuSans.ttf")
 dst = os.path.join(data_dir, "DejaVuSans.ttf")
 if os.path.exists(src) and not os.path.exists(dst):
-    import shutil
     shutil.copyfile(src, dst)
 PY
-  else
-    log "манифест не скачался ($ASSETS_URL) — продолжаю без внешних ассетов"
-  fi
-  rm -f "$manifest"
 else
-  log "все ассеты на месте"
+  log "манифест не скачался ($ASSETS_URL) — продолжаю без внешних ассетов"
 fi
+rm -f "$manifest"
 
 log "в $DATA_DIR: $(find "$DATA_DIR" -type f | wc -l) файл(ов)"
+exit_code 0
