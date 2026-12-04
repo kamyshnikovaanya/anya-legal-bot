@@ -1,0 +1,93 @@
+name: bot
+
+# Основной запуск бота (long polling) + эстафета.
+#  — workflow_dispatch: ручной старт и запуск по цепочке (бот сам ставит
+#    следующий запуск за ~30 минут до своего завершения);
+#  — schedule: запасной cron на случай, если цепочка оборвалась.
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "23 */6 * * *"
+
+# Один бот — один экземпляр: следующий запуск ждёт в очереди,
+# а не запускается параллельно (иначе Telegram отдаёт 409).
+concurrency:
+  group: legal-bot
+  cancel-in-progress: false
+
+permissions:
+  contents: write   # снимки данных в ветку bot-data
+  actions: write    # запуск следующего запуска (workflow_dispatch)
+
+jobs:
+  bot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    env:
+      DATA_DIR: /data
+      DATA_BRANCH: bot-data
+      MAX_SECONDS: "20700"
+      SNAPSHOT_EVERY: "600"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Установить Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Зависимости
+        run: bun install --frozen-lockfile || bun install
+
+      - name: Инструменты (ffmpeg, sqlite3)
+        run: |
+          command -v ffmpeg >/dev/null || sudo apt-get update && sudo apt-get install -y ffmpeg
+          command -v sqlite3 >/dev/null || sudo apt-get update && sudo apt-get install -y sqlite3
+          ffmpeg -version | head -1
+          sqlite3 --version
+
+      - name: Каталог данных /data
+        run: |
+          sudo mkdir -p /data
+          sudo chown -R "$(id -u):$(id -g)" /data
+
+      - name: Восстановить состояние из ветки bot-data
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: bash scripts/restore-data.sh
+
+      - name: Догрузить картинки и шрифты (если их нет в /data)
+        run: bash scripts/fetch-assets.sh
+
+      # ВАЖНО: снятие вебхука ломает работу бота на текущем хостинге
+      # (Spru). Шаг выполняется только если секрет DROP_WEBHOOK = true.
+      - name: Снять вебхук (long polling)
+        if: ${{ secrets.DROP_WEBHOOK == 'true' }}
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+        run: |
+          curl -fsS "https://api.telegram.org/bot${BOT_TOKEN}/deleteWebhook" \
+            -d "drop_pending_updates=false" || true
+          curl -fsS "https://api.telegram.org/bot${BOT_TOKEN}/getMe" | head -c 300
+
+      - name: Проверить бота (getMe, без снятия вебхука)
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+        run: |
+          curl -fsS "https://api.telegram.org/bot${BOT_TOKEN}/getMe" | head -c 300
+          echo
+
+      - name: Запустить бота под supervisor
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          ADMIN_CHAT_ID: ${{ secrets.ADMIN_CHAT_ID }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          PAY_PHONE: ${{ secrets.PAY_PHONE }}
+          PAY_NAME: ${{ secrets.PAY_NAME }}
+          PAY_INN: ${{ secrets.PAY_INN }}
+          PAY_BANK: ${{ secrets.PAY_BANK }}
+          CHANNEL_ID: ${{ secrets.CHANNEL_ID }}
+          BOT_USERNAME: ${{ secrets.BOT_USERNAME }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: bash scripts/supervisor.sh
