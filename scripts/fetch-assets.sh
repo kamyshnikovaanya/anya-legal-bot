@@ -12,7 +12,7 @@ ASSETS_URL="${ASSETS_URL:-https://anya-legal-bot-assets.spru.site}"
 REPO_ASSETS="assets"
 
 need=0
-for item in anna.jpg anna_bio.jpg pool pool2 areas3d profile fonts lawbase.json; do
+for item in anna.jpg anna_bio.jpg pool pool2 areas3d profile fonts; do
   if [ ! -e "$DATA_DIR/$item" ]; then need=1; fi
 done
 if [ "$need" = "0" ]; then
@@ -24,7 +24,7 @@ mkdir -p "$DATA_DIR"
 
 copy_from_repo() {
   [ -d "$REPO_ASSETS" ] || return 0
-  for item in anna.jpg anna_bio.jpg lawbase.json pool pool2 areas3d profile fonts; do
+  for item in anna.jpg anna_bio.jpg pool pool2 areas3d profile fonts; do
     if [ -e "$REPO_ASSETS/$item" ] && [ ! -e "$DATA_DIR/$item" ]; then
       cp -a "$REPO_ASSETS/$item" "$DATA_DIR/$item" && log "из репозитория: $item"
     fi
@@ -40,7 +40,7 @@ copy_from_repo
 
 # Чего не хватило — добираем из внешнего хранилища по манифесту.
 missing=0
-for item in anna.jpg anna_bio.jpg lawbase.json pool pool2 areas3d profile fonts; do
+for item in anna.jpg anna_bio.jpg pool pool2 areas3d profile fonts; do
   [ -e "$DATA_DIR/$item" ] || missing=1
 done
 
@@ -56,7 +56,10 @@ for f in files:
     rel = f["path"]
     dest = os.path.join(data_dir, rel)
     if os.path.exists(dest):
-        continue
+        h0 = hashlib.sha256(open(dest, "rb").read()).hexdigest()
+        if h0 == f.get("sha256"):
+            continue
+        print(f"[assets] устаревшая версия {rel} — обновляю")
     os.makedirs(os.path.dirname(dest), exist_ok=True)
     try:
         urllib.request.urlretrieve(f"{base}/{rel}", dest)
@@ -68,6 +71,14 @@ for f in files:
         print(f"[assets] КОНТРОЛЬНАЯ СУММА НЕ СОВПАЛА: {rel}")
     else:
         print(f"[assets] скачан {rel}")
+# база норм lawbase.json — необязательный файл: если его нет, бот работает без него
+lb = os.path.join(data_dir, "lawbase.json")
+if not os.path.exists(lb):
+    try:
+        urllib.request.urlretrieve(f"{base}/lawbase.json", lb)
+        print("[assets] скачан lawbase.json")
+    except Exception as e:
+        print(f"[assets] lawbase.json недоступен ({e}) — бот стартует без базы норм")
 # шрифт для чеков
 src = os.path.join(data_dir, "fonts", "DejaVuSans.ttf")
 dst = os.path.join(data_dir, "DejaVuSans.ttf")

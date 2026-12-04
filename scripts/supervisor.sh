@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Supervisor: держит бота живым внутри одного job'а GitHub Actions.
 #  — перезапускает бота при падении (с паузой);
-#  — каждые 10 минут снимает состояние в ветку bot-data;
-#  — заканчивает работу заранее (MAX_SECONDS), чтобы очередной запуск
-#    workflow успел подхватить эстафету без простоя.
+#  — каждые SNAPSHOT_EVERY секунд снимает состояние в ветку bot-data;
+#  — заканчивает работу заранее (MAX_SECONDS), чтобы следующий запуск
+#    (по расписанию cron) подхватил эстафету без простоя.
 set -uo pipefail
 . "$(dirname "$0")/common.sh"
 
@@ -18,6 +18,9 @@ exec > >(tee -a bot.log) 2>&1
 started=$(date +%s)
 deadline=$((started + MAX_SECONDS))
 bot_pid=""
+
+log "supervisor запущен, лимит job'а: ${MAX_SECONDS} с, снимок каждые ${SNAPSHOT_EVERY} с"
+log "STANDBY_MODE=${STANDBY_MODE:-0} SKIP_DELETE_WEBHOOK=${SKIP_DELETE_WEBHOOK:-0} BOT_POLLING=${BOT_POLLING:-1}"
 
 snapshot_loop() {
   while [ "$(date +%s)" -lt "$deadline" ]; do
@@ -41,23 +44,26 @@ trap cleanup EXIT
 snapshot_loop &
 snap_pid=$!
 
-# Эстафета: один раз за запуск ставим следующий запуск workflow.
-# Он встанет в очередь concurrency и стартует сразу, как завершится текущий.
-# Второй раз за запуск не ставим — иначе цепочка раздвоится.
-if [ -n "${GITHUB_REPOSITORY:-}" ] && command -v gh >/dev/null 2>&1; then
+# Эстафета: поставить следующий запуск заранее.
+# ВАЖНО: запуск, созданный через GITHUB_TOKEN, не порождает новых запусков
+# (защита GitHub от рекурсии). Поэтому эстафетой служит cron в bot.yml,
+# а этот шаг — только если задан личный токен GH_PAT.
+if [ -n "${GH_PAT:-}" ] && command -v gh >/dev/null 2>&1; then
   (
     sleep $(( MAX_SECONDS - 1800 ))
-    gh workflow run bot.yml --repo "$GITHUB_REPOSITORY" --ref "${GITHUB_REF_NAME:-main}" \
-      || log "не удалось поставить следующий запуск — подхватит keepalive"
+    GH_TOKEN="$GH_PAT" gh workflow run bot.yml --repo "$GITHUB_REPOSITORY" --ref "${GITHUB_REF_NAME:-main}" \
+      || log "не удалось поставить следующий запуск — подхватит расписание"
   ) &
   relay_pid=$!
+else
+  log "GH_PAT не задан — следующий запуск по расписанию cron в bot.yml"
 fi
 
 fast_fails=0
 while [ "$(date +%s)" -lt "$deadline" ]; do
   run_started=$(date +%s)
   log "запуск бота (long polling)"
-  BOT_POLLING=1 bun src/index.ts &
+  bun src/index.ts &
   bot_pid=$!
   wait "$bot_pid"
   code=$?
@@ -65,8 +71,10 @@ while [ "$(date +%s)" -lt "$deadline" ]; do
   uptime=$(( $(date +%s) - run_started ))
   log "бот завершился с кодом $code после ${uptime} с"
 
-  if tail -n 200 bot.log | grep -q "409 Conflict"; then
-    log "обнаружен 409: возможно, работает второй экземпляр — жду 60 с"
+  # 409 Conflict = работает второй экземпляр или вебхук не снят.
+  # Это не ошибка: ждём и пробуем снова.
+  if tail -n 200 bot.log | grep -q "409"; then
+    log "в логах есть 409 Conflict (вебхук активен или второй инстанс) — жду 60 с"
     sleep 60
   fi
 
@@ -84,5 +92,5 @@ while [ "$(date +%s)" -lt "$deadline" ]; do
   fi
 done
 
-log "время job'а вышло — передаю эстафету следующему запуску"
+log "время job'а вышло — передаю эстафету следующему запуску по расписанию"
 exit 0
