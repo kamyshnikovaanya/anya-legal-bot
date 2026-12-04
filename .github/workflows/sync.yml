@@ -1,7 +1,7 @@
 name: sync-repo-files
 
-# Раскладывает актуальные файлы репозитория (скрипты, README) в ветку main.
-# Файлы лежат во внешнем хранилище в repo-files.json (путь + base64).
+# Раскладывает актуальные файлы репозитория (скрипты, README) и картинки в ветку main.
+# Файлы лежат в публичных хранилищах ассетов (repo-files.json + manifest.json).
 # ВАЖНО: GITHUB_TOKEN не умеет менять файлы .github/workflows/* — поэтому
 # воркфлоу не коммитятся и не пушатся этим шагом (их обновляет сам репозиторий
 # через API или личный токен GH_PAT).
@@ -14,9 +14,10 @@ permissions:
 jobs:
   sync:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
     env:
       ASSETS_URL: https://anya-legal-bot-assets.spru.site
+      ASSETS_URL2: https://anya-legal-bot-assets2.spru.site
     steps:
       - uses: actions/checkout@v4
 
@@ -36,6 +37,31 @@ jobs:
           rm -f repo-files.json
           chmod +x scripts/*.sh 2>/dev/null || true
 
+      - name: Скопировать картинки и базу норм в assets/
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib, json, os, urllib.request
+          bases = [os.environ["ASSETS_URL"], os.environ["ASSETS_URL2"]]
+          for base in bases:
+              try:
+                  files = json.load(urllib.request.urlopen(base + "/manifest.json"))["files"]
+              except Exception as e:
+                  print("манифест не прочитан", base, e)
+                  continue
+              for f in files:
+                  rel = f["path"]
+                  dest = os.path.join("assets", rel)
+                  os.makedirs(os.path.dirname(dest), exist_ok=True)
+                  try:
+                      urllib.request.urlretrieve(base + "/" + rel, dest)
+                  except Exception as e:
+                      print("не скачан", rel, e)
+                      continue
+                  h = hashlib.sha256(open(dest, "rb").read()).hexdigest()
+                  print(("скачан " if h == f.get("sha256") else "ХЕШ НЕ СОВПАЛ "), rel)
+          PY
+
       - name: Закоммитить от имени Анны (без воркфлоу)
         run: |
           set -euo pipefail
@@ -45,13 +71,8 @@ jobs:
           if git diff --cached --quiet; then
             echo "изменений нет"
           else
-            git commit -m "Настройка GitHub-хостинга: скрипты и README"
-            for i in 1 2 3; do
-              git pull --rebase origin "${GITHUB_REF_NAME:-main}" && \
-              git push origin "HEAD:${GITHUB_REF_NAME:-main}" && { echo "файлы обновлены"; exit 0; }
-              echo "повтор попытки $i"
-              sleep 5
-            done
-            echo "не удалось отправить файлы"
-            exit 1
+            git commit -m "Синхронизация кода и ассетов с продакшена"
+            git push origin "HEAD:${GITHUB_REF_NAME:-main}"
+            echo "файлы обновлены"
           fi
+          git status --porcelain .github/workflows || true
