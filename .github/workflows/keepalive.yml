@@ -1,11 +1,13 @@
 name: keepalive
 
 # Страховка: проверяет, что бот жив (или стоит в очереди на запуск).
-# Если запусков нет — поднимает bot.yml (нужен личный токен GH_PAT:
-# запуск, созданный через GITHUB_TOKEN, не порождает новых запусков).
+# Если запусков нет — поднимает bot.yml.
+# Токен: GH_PAT (личный, надёжно работает). Если GH_PAT не задан, пробуем
+# GITHUB_TOKEN — GitHub обычно не порождает новый запуск от GITHUB_TOKEN,
+# тогда сработает резервное расписание bot.yml.
 on:
   schedule:
-    - cron: "*/15 * * * *"
+    - cron: "*/10 * * * *"
   workflow_dispatch:
 
 permissions:
@@ -22,18 +24,30 @@ jobs:
           GH_TOKEN: ${{ secrets.GH_PAT || secrets.GITHUB_TOKEN }}
           GH_PAT: ${{ secrets.GH_PAT }}
         run: |
+          set -uo pipefail
           active=$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/bot.yml/runs?per_page=30" \
             --jq '[.workflow_runs[] | select(.status == "in_progress" or .status == "queued" or .status == "waiting" or .status == "pending")] | length' 2>/dev/null || echo "?")
           echo "активных или ожидающих запусков bot.yml: $active"
-          if [ "$active" = "0" ]; then
-            echo "бот не запущен — запускаю bot.yml"
-            if [ -n "${GH_PAT:-}" ]; then
-              gh workflow run bot.yml --repo "$GITHUB_REPOSITORY" --ref "${GITHUB_REF_NAME:-main}" \
-                || echo "не удалось запустить bot.yml"
-            else
-              echo "GH_PAT не задан: запуск через GITHUB_TOKEN GitHub не разрешает."
-              echo "Бот поднимется по расписанию bot.yml (cron каждые 2 часа)."
+          if [ "$active" != "0" ]; then
+            echo "бот работает (или ждёт в очереди), ничего не делаю"
+            exit 0
+          fi
+          echo "бот не запущен — запускаю bot.yml"
+          started=0
+          if [ -n "${GH_PAT:-}" ]; then
+            if gh workflow run bot.yml --repo "$GITHUB_REPOSITORY" --ref "${GITHUB_REF_NAME:-main}"; then
+              echo "bot.yml запущен через GH_PAT"
+              started=1
             fi
-          else
-            echo "бот работает, ничего не делаю"
+          fi
+          if [ "$started" = "0" ]; then
+            if gh workflow run bot.yml --repo "$GITHUB_REPOSITORY" --ref "${GITHUB_REF_NAME:-main}"; then
+              echo "bot.yml запущен через GITHUB_TOKEN (если GitHub не разрешил — сработает cron bot.yml)"
+              started=1
+            else
+              echo "не удалось запустить bot.yml"
+            fi
+          fi
+          if [ "$started" = "0" ]; then
+            echo "ни один токен не сработал — ждём cron bot.yml (23 */2 * * *)"
           fi
