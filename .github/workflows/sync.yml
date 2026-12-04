@@ -1,0 +1,50 @@
+name: sync-repo-files
+
+# Раскладывает актуальные файлы репозитория (воркфлоу, скрипты, README)
+# из внешнего хранилища в ветку main. Файлы лежат там в repo-files.json
+# (путь + base64), чтобы их можно было обновлять без ручного копирования.
+# Коммит делается от имени Анны, обычным push, без force.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      ASSETS_URL: https://anya-legal-bot-assets.spru.site
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Скопировать файлы репозитория
+        run: |
+          set -euo pipefail
+          curl -fsSL "$ASSETS_URL/repo-files.json" -o repo-files.json
+          python3 - <<'PY'
+          import base64, json, os
+          j = json.load(open("repo-files.json"))
+          for f in j["files"]:
+              p = f["path"]
+              os.makedirs(os.path.dirname(p) or ".", exist_ok=True)
+              open(p, "wb").write(base64.b64decode(f["b64"]))
+              print("записан", p)
+          PY
+          rm -f repo-files.json
+          chmod +x scripts/*.sh 2>/dev/null || true
+
+      - name: Закоммитить от имени Анны
+        run: |
+          set -euo pipefail
+          git config user.name "Anna Kamyshnikova"
+          git config user.email "kamyshnikova.annie@yandex.ru"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "изменений нет"
+          else
+            git commit -m "Настройка GitHub-хостинга: воркфлоу, скрипты, README"
+            git push origin "HEAD:${GITHUB_REF_NAME:-main}"
+            echo "файлы обновлены"
+          fi
