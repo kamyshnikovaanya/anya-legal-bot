@@ -83,7 +83,7 @@ export type ActGroup = {
   /** общие синонимы: название без реквизитов, сокращения */
   loose: string[];
   /** точные формы: название с датой и номером, с указанием части */
-  strict: string[];
+  strict: { text: string; variant: ActVariant }[];
 };
 
 let registry: ActGroup[] | null = null;
@@ -151,9 +151,12 @@ function buildRegistry(base: Norm[]): ActGroup[] {
   }
   for (const g of byShort.values()) {
     const loose = new Set<string>();
-    const strict = new Set<string>();
+    const strict = new Map<string, ActVariant>();
     for (const v of g.variants) {
       const nm = nameOf(v.act);
+      for (const a of base.filter((n) => n.act === v.act).flatMap((n) => n.aliases || [])) {
+        loose.add(a);
+      }
       loose.add(nm);
       loose.add(nm.replace(" Российской Федерации", " РФ"));
       loose.add(g.short);
@@ -161,14 +164,17 @@ function buildRegistry(base: Norm[]): ActGroup[] {
       for (const d of declensions(nm)) loose.add(d);
       if (v.part) {
         const word = PART_WORDS[v.part] || v.part;
-        strict.add(`${nm} (часть ${word})`);
-        strict.add(`${g.short} (часть ${word})`);
+        strict.set(`${nm} (часть ${word})`, v);
+        strict.set(`${g.short} (часть ${word})`, v);
       }
-      strict.add(v.act);
-      if (v.date && v.num) strict.add(`от ${v.date} № ${v.num}`);
+      strict.set(v.act, v);
+      if (v.date && v.num) strict.set(`от ${v.date} № ${v.num}`, v);
     }
     g.loose = [...loose].filter((s) => s.length >= 3).sort((a, b) => b.length - a.length);
-    g.strict = [...strict].filter((s) => s.length >= 5).sort((a, b) => b.length - a.length);
+    g.strict = [...strict.entries()]
+      .filter(([s]) => s.length >= 5)
+      .sort((a, b) => b[0].length - a[0].length)
+      .map(([s, v]) => ({ text: s, variant: v }));
   }
   return [...byShort.values()];
 }
@@ -206,8 +212,7 @@ function findAliasHits(text: string): AliasHit[] {
       }
     };
     for (const a of g.strict) {
-      const v = g.variants.find((x) => x.act === a || `от ${x.date} № ${x.num}` === a);
-      push(a, v || g.variants[0]);
+      push(a.text, a.variant);
     }
     for (const a of g.loose) push(a, null);
   }

@@ -12,7 +12,7 @@
 import { Bot, InputFile } from "grammy";
 import { kvGet, kvSet } from "./db";
 import { CATEGORY_TITLES, SERVICES, type Category } from "./catalog";
-import { generate } from "./llm";
+import { generate, generateFast, generateQuick } from "./llm";
 import { sendPhotoFile } from "./upload";
 import { splitPost, sanitizePost } from "./posttext";
 
@@ -121,8 +121,8 @@ export async function areaPostText(cat: Category): Promise<{ text: string; topic
 
   let text = "";
   try {
-    const r = await generate(sys, user);
-    const raw = (r.text || "").trim();
+    const r = await generateFast(sys, user, 30000, 900);
+    const raw = (r?.text || "").trim();
     text = /Free limit reached|get unlimited replies|enter\.pollinations/i.test(raw) ? "" : raw;
   } catch {
     text = "";

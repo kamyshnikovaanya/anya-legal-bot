@@ -49,6 +49,7 @@ export async function generate(system: string, user: string): Promise<LlmResult>
             ],
             temperature: 0.4,
             max_tokens: 2200,
+            reasoning_effort: "low",
           }),
         });
         if (r.ok) {
@@ -100,6 +101,73 @@ export async function generate(system: string, user: string): Promise<LlmResult>
     }
   }
   throw lastErr instanceof Error ? lastErr : new Error("generation failed");
+}
+
+/**
+ * Быстрая генерация для коротких задач (темы постов, роликов, вопросов).
+ * Модель gpt-oss-20b с низким reasoning и малым max_tokens отвечает за 2–4 секунды
+ * вместо десятков секунд у «думающей» модели.
+ */
+export async function generateFast(
+  system: string,
+  user: string,
+  budgetMs = 15_000,
+  maxTokens = 400,
+): Promise<LlmResult | null> {
+  const groq = process.env.GROQ_API_KEY;
+  if (groq) {
+    const models = ["openai/gpt-oss-20b", "openai/gpt-oss-120b"];
+    for (const model of models) {
+      try {
+        const r = await fetchWithRetry(
+          GROQ_URL,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json", Authorization: `Bearer ${groq}` },
+            body: JSON.stringify({
+              model,
+              messages: [
+                { role: "system", content: system },
+                { role: "user", content: user },
+              ],
+              temperature: 0.6,
+              max_tokens: maxTokens,
+              reasoning_effort: "low",
+            }),
+          },
+          1,
+          Math.min(12_000, budgetMs),
+        );
+        if (r.ok) {
+          const j = (await r.json()) as any;
+          const text = j?.choices?.[0]?.message?.content;
+          if (text) return { text: String(text).trim(), provider: `groq:${model}` };
+        }
+      } catch {
+        /* следующая модель */
+      }
+    }
+  }
+  return generateQuick(system, user, budgetMs);
+}
+
+/**
+ * Быстрая генерация с жёстким лимитом времени.
+ * Нужна там, где пользователь ждёт ответа в чате: если провайдер тупит,
+ * лучше честно ответить запасным вариантом, чем держать чат «висящим».
+ */
+export async function generateQuick(system: string, user: string, budgetMs = 25_000): Promise<LlmResult | null> {
+  let timer: NodeJS.Timeout | undefined;
+  const guard = new Promise<null>((resolve) => {
+    timer = setTimeout(() => resolve(null), budgetMs);
+  });
+  try {
+    return await Promise.race([generate(system, user), guard]);
+  } catch {
+    return null;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 /**

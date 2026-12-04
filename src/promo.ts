@@ -14,7 +14,7 @@
 import { Bot } from "grammy";
 import { kvGet, kvSet } from "./db";
 import { CATEGORY_TITLES, SERVICES, type Category } from "./catalog";
-import { generate } from "./llm";
+import { generate, generateFast, generateQuick } from "./llm";
 import { sendPhotoFile } from "./upload";
 import { splitPost, sanitizePost } from "./posttext";
 import { AREA_CATEGORIES, AREA_IMAGE, CHANNEL_ID, BOT_USERNAME } from "./areas";
@@ -173,8 +173,8 @@ const IDEA_SYS = `Ты — редактор Telegram-канала юриста �
 export async function proposePostIdea(): Promise<PostIdea> {
   const cat = pickArea();
   const title = CATEGORY_TITLES[cat].replace(" — услуги", "");
-  const used = listOf(USED_POSTS).concat(listOf(REJECTED_POSTS)).slice(-40);
-  const headings = seenHeadings().slice(-40);
+  const used = listOf(USED_POSTS).concat(listOf(REJECTED_POSTS)).slice(-15);
+  const headings = seenHeadings().slice(-15);
   const avoid = [...used, ...headings].filter(Boolean);
   const user =
     `Отрасль: «${title}».` +
@@ -183,8 +183,8 @@ export async function proposePostIdea(): Promise<PostIdea> {
   let topic = "";
   let summary = "";
   try {
-    const r = await generate(IDEA_SYS, user);
-    const raw = (r.text || "").trim();
+    const r = await generateFast(IDEA_SYS, user, 12000);
+    const raw = (r?.text || "").trim();
     if (!/Free limit reached|get unlimited replies|enter\.pollinations/i.test(raw)) {
       const tm = raw.match(/ТЕМА:\s*(.+)/i);
       const sm = raw.match(/О ЧЁМ:\s*([\s\S]+)/i);
@@ -195,8 +195,9 @@ export async function proposePostIdea(): Promise<PostIdea> {
     /* ниже — запасной вариант */
   }
   if (!topic) {
-    const svc = SERVICES.filter((s) => s.category === cat)[0];
-    topic = `${title}: ${svc ? svc.title.toLowerCase() : "разбор ситуации"}`;
+    const pool = SERVICES.filter((s) => s.category === cat);
+    const svc = pool.length ? pool[Math.floor(Math.random() * pool.length)] : undefined;
+    topic = svc ? svc.title : `${title}: разбор ситуации`;
     summary = "Разбираем частую ситуацию клиента, какие документы нужны и какие нормы закона применяются.";
   }
   if (!summary) summary = "Разбираем частую ситуацию клиента и даём понятный порядок действий.";
@@ -222,8 +223,8 @@ export async function promoPostText(idea: PostIdea): Promise<{ text: string; top
 
   let text = "";
   try {
-    const r = await generate(POST_SYS, user);
-    const raw = (r.text || "").trim();
+    const r = await generateFast(POST_SYS, user, 30000, 900);
+    const raw = (r?.text || "").trim();
     text = /Free limit reached|get unlimited replies|enter\.pollinations/i.test(raw) ? "" : raw;
   } catch {
     text = "";

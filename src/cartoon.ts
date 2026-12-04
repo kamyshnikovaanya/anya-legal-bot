@@ -11,7 +11,7 @@ import { mkdir, writeFile, rm, readFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { kvGet, kvSet } from "./db";
 import { CATEGORY_TITLES, SERVICES, type Category } from "./catalog";
-import { generate } from "./llm";
+import { generate, generateFast, generateQuick } from "./llm";
 import { CHANNEL_ID, BOT_USERNAME } from "./areas";
 import { pickImage, pickArea, rememberChannelText } from "./promo";
 
@@ -56,14 +56,15 @@ const IDEA_SYS = `Ты — редактор коротких вертикаль�
 export async function proposeCartoonIdea(): Promise<CartoonIdea> {
   const cat = pickArea();
   const title = CATEGORY_TITLES[cat].replace(" — услуги", "");
-  const avoid = listOf(USED).concat(listOf(REJECTED)).slice(-30);
+  const avoid = listOf(USED).concat(listOf(REJECTED)).slice(-15);
   let topic = "";
   try {
-    const r = await generate(
+    const r = await generateFast(
       IDEA_SYS,
       `Отрасль: «${title}».` + (avoid.length ? `\nЭти темы уже были — не повторяй:\n${avoid.map((a) => `— ${a}`).join("\n")}` : ""),
+      12000,
     );
-    const raw = (r.text || "").trim();
+    const raw = (r?.text || "").trim();
     if (!/Free limit reached|get unlimited replies|enter\.pollinations/i.test(raw)) {
       topic = (raw.match(/ТЕМА:\s*(.+)/i)?.[1] || "").trim().replace(/\*\*/g, "").slice(0, 80);
     }
@@ -71,8 +72,9 @@ export async function proposeCartoonIdea(): Promise<CartoonIdea> {
     /* запасной вариант ниже */
   }
   if (!topic) {
-    const svc = SERVICES.filter((s) => s.category === cat)[0];
-    topic = `${title}: ${svc ? svc.title.toLowerCase() : "разбор ситуации"}`;
+    const pool = SERVICES.filter((s) => s.category === cat);
+    const svc = pool.length ? pool[Math.floor(Math.random() * pool.length)] : undefined;
+    topic = svc ? svc.title : `${title}: разбор ситуации`;
   }
   return { cat, topic, image: pickImage(topic, cat) };
 }
@@ -111,8 +113,8 @@ export async function cartoonScenes(idea: CartoonIdea): Promise<Scene[]> {
   const svc = SERVICES.filter((s) => s.category === idea.cat)[0];
   let body: string[] = [];
   try {
-    const r = await generate(SCRIPT_SYS, `Тема ролика: «${idea.topic}». Отрасль: «${title}».`);
-    const raw = (r.text || "").trim();
+    const r = await generateFast(SCRIPT_SYS, `Тема ролика: «${idea.topic}». Отрасль: «${title}».`, 45000, 1400);
+    const raw = (r?.text || "").trim();
     if (!/Free limit reached|get unlimited replies|enter\.pollinations/i.test(raw)) {
       body = raw
         .split("\n")

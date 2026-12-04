@@ -1,4 +1,5 @@
 import { Bot, InputFile } from "grammy";
+import { appendFileSync } from "node:fs";
 import { Hono } from "hono";
 import { serve } from "@hono/node-server";
 import { SERVICES, findService, servicesByCategory, detectOutOfScope, detectCategory, DISCLAIMER, ESCALATION_PER_DAY, CATEGORY_TITLES, type Category } from "./catalog";
@@ -6,7 +7,7 @@ import {
   createOrder, getOrder, getOrderByUser, updateOrder, listOrders, stats,
   isAdmin, setAdmin, loadAdmin, appendAnswer, openOrders, awaitingOrders, paidOrders, kvGet, kvSet,
 } from "./db";
-import { generate, transcribeAudio, describeImage, hasGroq, translate, detectLanguageLLM } from "./llm";
+import { generate, generateQuick, transcribeAudio, describeImage, hasGroq, translate, detectLanguageLLM } from "./llm";
 import { downloadTelegramFile, toMp3, extractAudio, extractFrames, extractTextFromFile } from "./media";
 import { mainKeyboard, serviceCard, priceList, categoryKeyboard, serviceKeyboard, languageKeyboard, cabinetKeyboard, areaKeyboard } from "./texts";
 import { startFlow, getFlow, clearFlow, saveAnswers } from "./state";
@@ -927,17 +928,18 @@ async function handleText(chatId: number, userId: number, username: string, text
   const sys = lawyerSystem(lang) + normsPrompt(text);
   let answer = "";
   try {
-    const res = await generate(sys, historyText(turns) + "Вопрос клиента: " + text);
-    answer = sanitizePost(res.text);
+    const res = await generateQuick(sys, historyText(turns) + "Вопрос клиента: " + text, 90_000);
+    answer = sanitizePost(res?.text || "");
     // перегенерация, если модель сослалась на непроверенные нормы
     const bad = unverifiedCitations(answer);
     if (bad.length) {
       try {
-        const fixed = await generate(
+        const fixed = await generateQuick(
           sys + citationFixPrompt(bad),
           historyText(turns) + "Вопрос клиента: " + text,
+          60_000,
         );
-        const cand = sanitizePost(fixed.text);
+        const cand = sanitizePost(fixed?.text || "");
         if (unverifiedCitations(cand).length < bad.length) answer = cand;
       } catch (e) {
         console.error("lawyer regen", e);
@@ -1542,7 +1544,11 @@ app.get("/cron", async (c) => {
   });
 });
 
-await bot.init();
+try {
+  await bot.init();
+} catch (e) {
+  console.error("bot.init", e);
+}
 try {
   await bot.api.setMyCommands([
     { command: "start", description: "Начать" },
@@ -1560,11 +1566,114 @@ try {
 }
 
 const port = Number(process.env.PORT || 3000);
-serve({ fetch: app.fetch, port, hostname: "0.0.0.0" });
+const server = serve({ fetch: app.fetch, port, hostname: "0.0.0.0" });
 console.log(`[legal-bot] listening on ${port}`);
 
-setInterval(() => {
-  sweepPayments().catch(() => {});
-  remindUnpaid().catch(() => {});
-  runChannelCycle().catch(() => {});
-}, 10 * 60 * 1000);
+// STANDBY_MODE=1 — режим «резерва»: фоновые действия (сверка оплат, напоминания,
+// автопосты в канал) не выполняются. Нужен, пока основной бот работает на Spru,
+// чтобы два инстанса не дублировали рассылки и посты в канал.
+const STANDBY_MODE = process.env.STANDBY_MODE === "1";
+
+if (!STANDBY_MODE) {
+  setInterval(() => {
+    sweepPayments().catch(() => {});
+    remindUnpaid().catch(() => {});
+    runChannelCycle().catch(() => {});
+  }, 10 * 60 * 1000);
+} else {
+  console.log("[legal-bot] STANDBY_MODE=1 — фоновые рассылки и автопосты отключены");
+}
+
+/* ---------- long polling (самостоятельный хостинг) ---------- */
+
+// BOT_POLLING=0 — вебхук-режим (по умолчанию — long polling).
+const POLLING = process.env.BOT_POLLING !== "0";
+// SKIP_DELETE_WEBHOOK=1 — не снимать вебхук (нужно, пока бот параллельно живёт на Spru).
+const SKIP_DELETE_WEBHOOK = process.env.SKIP_DELETE_WEBHOOK === "1";
+
+// Свой цикл опроса вместо grammY bot.start():
+// bot.start() внутри сам вызывает deleteWebhook, а нам нужно уметь НЕ трогать
+// вебхук живого бота на Spru (SKIP_DELETE_WEBHOOK=1).
+let pollOffset = 0;
+
+async function pollOnce(timeoutSec: number) {
+  const updates = await bot.api.getUpdates({
+    offset: pollOffset || undefined,
+    limit: 20,
+    timeout: timeoutSec,
+    allowed_updates: ["message", "callback_query", "edited_message", "channel_post", "edited_channel_post"],
+  });
+  for (const update of updates) {
+    pollOffset = update.update_id + 1;
+    try {
+      await bot.handleUpdate(update as never);
+    } catch (e) {
+      console.error("[legal-bot] ошибка обработки апдейта", update.update_id, e);
+    }
+  }
+  return updates.length;
+}
+
+async function startPolling() {
+  if (!POLLING) {
+    console.log("[legal-bot] BOT_POLLING=0 — вебхук-режим, polling не запускается");
+    return;
+  }
+  for (;;) {
+    if (shuttingDown) return;
+    try {
+      const me = await bot.api.getMe();
+      console.log(`[legal-bot] polling: @${me.username}`);
+      const info = await bot.api.getWebhookInfo();
+      if (SKIP_DELETE_WEBHOOK) {
+        console.log(`[legal-bot] текущий вебхук: ${info.url || "нет"} (SKIP_DELETE_WEBHOOK=1 — вебхук не трогаю)`);
+      } else {
+        if (info.url) console.log(`[legal-bot] снимаю вебхук: ${info.url}`);
+        await bot.api.deleteWebhook({ drop_pending_updates: false });
+        console.log("[legal-bot] вебхук снят, стартую long polling");
+      }
+      console.log("[legal-bot] long polling запущен");
+      while (!shuttingDown) {
+        const n = await pollOnce(25);
+        if (n > 0) console.log(`[legal-bot] обработано апдейтов: ${n}`);
+      }
+      console.log("[legal-bot] polling остановлен");
+    } catch (e) {
+      const msg = (e as Error)?.message || String(e);
+      console.error("[legal-bot] polling упал:", msg);
+      // 409 — вебхук активен (бот живёт на другом хостинге) или второй экземпляр.
+      // В этом случае вебхук НЕ снимаем: ждём и пробуем снова.
+      const delay = /409|Conflict/i.test(msg) ? 60_000 : 15_000;
+      await new Promise((r) => setTimeout(r, delay));
+    }
+  }
+}
+
+let shuttingDown = false;
+async function shutdown(signal: string) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  try {
+    appendFileSync(`${DATA_DIR}/shutdown.log`, `${new Date().toISOString()} ${signal}\n`);
+  } catch {}
+  try {
+    console.log(`[legal-bot] получен ${signal}, останавливаюсь`);
+  } catch {}
+  try {
+    await bot.stop();
+  } catch (e) {
+    console.error("bot.stop", e);
+  }
+  try {
+    (server as any)?.close?.();
+  } catch (e) {
+    console.error("server.close", e);
+  }
+  process.exit(0);
+}
+process.on("SIGTERM", () => void shutdown("SIGTERM"));
+process.on("SIGINT", () => void shutdown("SIGINT"));
+
+if (POLLING) {
+  void startPolling();
+}
