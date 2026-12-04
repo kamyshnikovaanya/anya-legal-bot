@@ -1,0 +1,66 @@
+name: import
+
+# Одноразовый импорт кода и ассетов в репозиторий.
+# Код лежит в source-bundle.json на статическом хранилище, картинки и шрифты —
+# там же, по манифесту. Workflow скачивает их, раскладывает по репозиторию
+# и делает коммит от имени Анны (автор и коммитер — её данные).
+# Ветку main не переписывает: обычный fast-forward, без force.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  import:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      ASSETS_URL: https://anya-legal-bot-assets.spru.site
+      GIT_AUTHOR_NAME: Anna Kamyshnikova
+      GIT_AUTHOR_EMAIL: kamyshnikova.annie@yandex.ru
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Скачать архив исходников
+        run: |
+          curl -fsS "$ASSETS_URL/source-bundle.json" -o source-bundle.json
+          python3 - <<'PY'
+          import base64, json, tarfile, io
+          b = json.load(open("source-bundle.json"))["tarball_b64"]
+          data = base64.b64decode(b)
+          tarfile.open(fileobj=io.BytesIO(data), mode="r:gz").extractall(".")
+          print("исходники распакованы")
+          PY
+          rm -f source-bundle.json
+          ls -la
+
+      - name: Скачать картинки, шрифты и базу норм
+        run: |
+          python3 - <<'PY'
+          import json, os, hashlib, urllib.request
+          base = os.environ["ASSETS_URL"]
+          files = json.load(urllib.request.urlopen(base + "/manifest.json"))["files"]
+          for f in files:
+              dest = os.path.join("assets", f["path"])
+              if os.path.exists(dest):
+                  continue
+              os.makedirs(os.path.dirname(dest) or ".", exist_ok=True)
+              urllib.request.urlretrieve(f"{base}/{f['path']}", dest)
+              h = hashlib.sha256(open(dest, "rb").read()).hexdigest()
+              print(("OK  " if h == f.get("sha256") else "DIFF"), dest)
+          PY
+
+      - name: Коммит от имени Анны
+        run: |
+          git config user.name "$GIT_AUTHOR_NAME"
+          git config user.email "$GIT_AUTHOR_EMAIL"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "изменений нет"
+            exit 0
+          fi
+          git commit -m "Импорт кода и ассетов юридического бота"
+          git push origin "HEAD:$(git rev-parse --abbrev-ref HEAD)"
