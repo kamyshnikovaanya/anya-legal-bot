@@ -1,0 +1,31 @@
+name: keepalive
+
+# Страховка: если бот не запущен и не стоит в очереди — запускает bot.yml.
+# Цепочка в bot.yml сама ставит следующий запуск, поэтому сюда попадаем
+# только когда что-то пошло не так (job упал, крон не сработал и т.п.).
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+
+permissions:
+  actions: write
+
+jobs:
+  keepalive:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Проверить, жив ли запуск бота
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          active=$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/bot.yml/runs?per_page=30" \
+            --jq '[.workflow_runs[] | select(.status == "in_progress" or .status == "queued" or .status == "waiting" or .status == "pending")] | length')
+          echo "активных или ожидающих запусков bot.yml: $active"
+          if [ "$active" = "0" ]; then
+            echo "бот не запущен — запускаю bot.yml"
+            gh workflow run bot.yml --repo "$GITHUB_REPOSITORY" --ref "${GITHUB_REF_NAME:-main}"
+          else
+            echo "бот работает, ничего не делаю"
+          fi
