@@ -46,6 +46,12 @@ jobs:
             echo "исходники уже в репозитории"
           else
             git commit -m "Исходники юридического бота"
-            git push origin "HEAD:${GITHUB_REF_NAME:-main}"
-            echo "исходники загружены"
+            for i in 1 2 3; do
+              git pull --rebase origin "${GITHUB_REF_NAME:-main}" && \
+              git push origin "HEAD:${GITHUB_REF_NAME:-main}" && { echo "исходники загружены"; exit 0; }
+              echo "повтор попытки $i"
+              sleep 5
+            done
+            echo "не удалось отправить исходники"
+            exit 1
           fi

@@ -46,7 +46,12 @@ jobs:
             echo "изменений нет"
           else
             git commit -m "Настройка GitHub-хостинга: скрипты и README"
-            git push origin "HEAD:${GITHUB_REF_NAME:-main}"
-            echo "файлы обновлены"
+            for i in 1 2 3; do
+              git pull --rebase origin "${GITHUB_REF_NAME:-main}" && \
+              git push origin "HEAD:${GITHUB_REF_NAME:-main}" && { echo "файлы обновлены"; exit 0; }
+              echo "повтор попытки $i"
+              sleep 5
+            done
+            echo "не удалось отправить файлы"
+            exit 1
           fi
-          git status --porcelain .github/workflows || true
