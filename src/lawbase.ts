@@ -1,0 +1,386 @@
+/**
+ * Проверенная база норм.
+ *
+ * Бот не имеет права ссылаться на статью, которой нет в этой базе. База
+ * пополняется только вручную, после сверки с официальным текстом
+ * (base.garant.ru, pravo.gov.ru, consultant.ru). Каждая запись содержит
+ * точное название акта, дату, номер, статью (при необходимости — часть и
+ * пункт) и краткое содержание нормы.
+ *
+ * Файл базы: $DATA_DIR/lawbase.json (или /app/assets/lawbase.json).
+ */
+import { readFileSync, existsSync } from "node:fs";
+
+export type Norm = {
+  act: string;
+  short: string;
+  date: string;
+  num: string;
+  article: string;
+  part?: string;
+  point?: string;
+  text: string;
+  heading?: string;
+  aliases?: string[];
+};
+
+const DATA_DIR = process.env.DATA_DIR || "/data";
+
+function paths(): string[] {
+  return [
+    `${DATA_DIR}/lawbase.json`,
+    "/app/assets/lawbase.json",
+    `${process.cwd()}/assets/lawbase.json`,
+    `${process.cwd()}/../assets/lawbase.json`,
+  ];
+}
+
+let cache: Norm[] | null = null;
+
+export function loadLawbase(): Norm[] {
+  if (cache) return cache;
+  for (const p of paths()) {
+    try {
+      if (!existsSync(p)) continue;
+      const arr = JSON.parse(readFileSync(p, "utf8"));
+      if (Array.isArray(arr) && arr.length) {
+        cache = arr as Norm[];
+        return cache;
+      }
+    } catch {
+      /* пробуем следующий путь */
+    }
+  }
+  cache = [];
+  return cache;
+}
+
+/** Ключ сверки: сокращённое название акта + номер статьи (или пункта). */
+export function normKey(short: string, article: string): string {
+  return `${short.toUpperCase().replace(/\s+/g, " ").trim()}|${article.replace(/\s+/g, "")}`;
+}
+
+/* ------------------------------------------------------------------ */
+/* Реестр актов: строится из самой базы, чтобы подсказки и проверка     */
+/* использовали одни и те же реквизиты.                                */
+/* ------------------------------------------------------------------ */
+
+/** Один вариант акта: конкретная часть кодекса со своими реквизитами. */
+export type ActVariant = {
+  act: string;
+  short: string;
+  date: string;
+  num: string;
+  part: string;
+  hasArticles: boolean;
+  hasPoints: boolean;
+};
+
+export type ActGroup = {
+  short: string;
+  /** варианты акта (у кодексов — по частям) */
+  variants: ActVariant[];
+  /** общие синонимы: название без реквизитов, сокращения */
+  loose: string[];
+  /** точные формы: название с датой и номером, с указанием части */
+  strict: string[];
+};
+
+let registry: ActGroup[] | null = null;
+
+const PART_WORDS: Record<string, string> = {
+  "1": "первая",
+  "2": "вторая",
+  "3": "третья",
+  "4": "четвертая",
+};
+
+function nameOf(act: string): string {
+  return act
+    .replace(/ от \d\d\.\d\d\.\d{4}( № [^,«»]*)?/u, "")
+    .replace(/ \(часть (первая|вторая|третья|четвертая)\)/u, "")
+    .trim();
+}
+
+/** Падежные формы названия акта: «Трудового кодекса РФ», «Налоговым кодексом РФ». */
+export function declensions(name: string): string[] {
+  const out = new Set<string>();
+  const tail = " Российской Федерации";
+  const adjForms = ["", "ого", "ому", "ым", "ом"];
+  const nounForms = ["", "а", "у", "ом", "е", "и"];
+  for (const a of adjForms) {
+    for (const n of nounForms) {
+      let s = name;
+      if (a) s = s.replace(/([\p{L}]+?)(ой|ий)(?= кодекс)/u, `$1${a}`);
+      if (n) s = s.replace(/кодекс(?!а)/u, `кодекс${n}`);
+      out.add(s);
+      out.add(s.replace(tail, " РФ"));
+    }
+  }
+  return [...out].filter((s) => s.length >= 6);
+}
+
+function buildRegistry(base: Norm[]): ActGroup[] {
+  const byShort = new Map<string, ActGroup>();
+  const variants = new Map<string, ActVariant>();
+  for (const n of base) {
+    const key = `${n.act}`;
+    let v = variants.get(key);
+    if (!v) {
+      v = {
+        act: n.act,
+        short: n.short,
+        date: n.date,
+        num: n.num,
+        part: n.part || "",
+        hasArticles: false,
+        hasPoints: false,
+      };
+      variants.set(key, v);
+    }
+    if (n.article) v.hasArticles = true;
+    if (n.point) v.hasPoints = true;
+  }
+  for (const v of variants.values()) {
+    let g = byShort.get(v.short);
+    if (!g) {
+      g = { short: v.short, variants: [], loose: [], strict: [] };
+      byShort.set(v.short, g);
+    }
+    g.variants.push(v);
+  }
+  for (const g of byShort.values()) {
+    const loose = new Set<string>();
+    const strict = new Set<string>();
+    for (const v of g.variants) {
+      const nm = nameOf(v.act);
+      loose.add(nm);
+      loose.add(nm.replace(" Российской Федерации", " РФ"));
+      loose.add(g.short);
+      // падежные формы названия: «Трудового кодекса РФ», «Налоговым кодексом РФ»
+      for (const d of declensions(nm)) loose.add(d);
+      if (v.part) {
+        const word = PART_WORDS[v.part] || v.part;
+        strict.add(`${nm} (часть ${word})`);
+        strict.add(`${g.short} (часть ${word})`);
+      }
+      strict.add(v.act);
+      if (v.date && v.num) strict.add(`от ${v.date} № ${v.num}`);
+    }
+    g.loose = [...loose].filter((s) => s.length >= 3).sort((a, b) => b.length - a.length);
+    g.strict = [...strict].filter((s) => s.length >= 5).sort((a, b) => b.length - a.length);
+  }
+  return [...byShort.values()];
+}
+
+export function actRegistry(): ActGroup[] {
+  if (!registry) registry = buildRegistry(loadLawbase());
+  return registry;
+}
+
+/* ------------------------------------------------------------------ */
+/* Разбор ссылок                                                       */
+/* ------------------------------------------------------------------ */
+
+export type FoundCite = {
+  act: string;
+  actName: string;
+  article: string;
+  point?: string;
+  part?: string;
+  raw: string;
+};
+
+type AliasHit = { group: ActGroup; variant: ActVariant | null; start: number; end: number };
+
+function findAliasHits(text: string): AliasHit[] {
+  const low = text.toLowerCase();
+  const hits: AliasHit[] = [];
+  for (const g of actRegistry()) {
+    const push = (alias: string, variant: ActVariant | null) => {
+      const needle = alias.toLowerCase();
+      let idx = low.indexOf(needle);
+      while (idx !== -1) {
+        hits.push({ group: g, variant, start: idx, end: idx + alias.length });
+        idx = low.indexOf(needle, idx + 1);
+      }
+    };
+    for (const a of g.strict) {
+      const v = g.variants.find((x) => x.act === a || `от ${x.date} № ${x.num}` === a);
+      push(a, v || g.variants[0]);
+    }
+    for (const a of g.loose) push(a, null);
+  }
+  hits.sort((a, b) => b.end - b.start - (a.end - a.start) || a.start - b.start);
+  const kept: AliasHit[] = [];
+  for (const h of hits) {
+    const clash = kept.find(
+      (k) => !(k.start === h.start && k.end === h.end) && h.start < k.end && k.start < h.end,
+    );
+    if (clash) continue;
+    kept.push(h);
+  }
+  kept.sort((a, b) => a.start - b.start);
+  return kept;
+}
+
+type Mention = {
+  kind: "article" | "point";
+  num: string;
+  start: number;
+  end: number;
+};
+
+function findMentions(text: string): Mention[] {
+  const out: Mention[] = [];
+  const artRe = /(?:ст|статья|статьи|статье|статью|статьёй)\.?\s*(\d+(?:\.\d+)?)(?:\s*[–—-]\s*(\d+(?:\.\d+)?))?/giu;
+  let m: RegExpExecArray | null;
+  while ((m = artRe.exec(text))) {
+    out.push({ kind: "article", num: m[1], start: m.index, end: artRe.lastIndex });
+    if (m[2]) out.push({ kind: "article", num: m[2], start: m.index, end: artRe.lastIndex });
+  }
+  const ptRe = /(?:п|пункт|пункта|пункте|подпункт)\.?\s*(\d+(?:\.\d+)?)/giu;
+  while ((m = ptRe.exec(text))) {
+    out.push({ kind: "point", num: m[1], start: m.index, end: ptRe.lastIndex });
+  }
+  return out;
+}
+
+/**
+ * Достаёт из текста ссылки вида «Трудовой кодекс Российской Федерации от
+ * 30.12.2001 № 197-ФЗ, ст. 178», «Федеральный закон от 21.12.2013 № 353-ФЗ,
+ * ст. 5, ст. 6», «Правила дорожного движения, п. 2.1», а также обратный
+ * порядок «ст. 178 Трудового кодекса РФ».
+ */
+export function extractCitations(text: string): FoundCite[] {
+  const out: FoundCite[] = [];
+  const hits = findAliasHits(text);
+  const mentions = findMentions(text);
+  if (!hits.length) return out;
+  for (const mn of mentions) {
+    // ближайшее название акта: до или после упоминания, на близком расстоянии
+    let best: AliasHit | null = null;
+    let bestDist = Infinity;
+    for (const h of hits) {
+      const dist = mn.start >= h.end ? mn.start - h.end : h.start >= mn.end ? h.start - mn.end : 0;
+      if (dist > 120) continue;
+      if (dist < bestDist) {
+        best = h;
+        bestDist = dist;
+      }
+    }
+    if (!best) continue;
+    const h = best;
+    const head = text.slice(h.start, h.end);
+    const actName = h.variant ? h.variant.act : h.group.variants[0].act;
+    let part = h.variant?.part || "";
+    if (!part) {
+      const near = text.slice(Math.max(0, mn.start - 60), mn.end + 20);
+      const ch = near.match(/ч\.?\s*(\d+)/u);
+      if (ch) part = ch[1];
+    }
+    if (mn.kind === "article") {
+      out.push({ act: h.group.short, actName, article: mn.num, part, raw: `${head} … ст. ${mn.num}` });
+    } else {
+      out.push({ act: h.group.short, actName, article: "", point: mn.num, raw: `${head} … п. ${mn.num}` });
+    }
+  }
+  return out;
+}
+
+/** Проверяет одну ссылку по базе. */
+function checkCite(c: FoundCite, base: Norm[]): boolean {
+  const cands = base.filter(
+    (n) =>
+      n.short === c.act &&
+      (c.article ? n.article === c.article : !!c.point && n.point === c.point),
+  );
+  if (!cands.length) return false;
+  return cands.some((n) => {
+    if (c.part && n.part && c.part !== n.part) return false;
+    return true;
+  });
+}
+
+/** Сверяет ссылки в тексте с базой. Возвращает те, которых в базе нет. */
+export function unverifiedCitations(text: string): FoundCite[] {
+  const base = loadLawbase();
+  const cites = extractCitations(text);
+  if (!base.length) return cites;
+  return cites.filter((c) => !checkCite(c, base));
+}
+
+/** Подбирает нормы из базы по словам вопроса. */
+export function relevantNorms(question: string, limit = 12): Norm[] {
+  const base = loadLawbase();
+  const q = question.toLowerCase();
+  const words = q.split(/[^а-яёa-z0-9]+/).filter((w) => w.length > 3);
+  const scored = base.map((n) => {
+    const hay = `${n.act} ${n.short} ${n.text} ${n.heading || ""} ${n.article}`.toLowerCase();
+    let s = 0;
+    for (const w of words) if (hay.includes(w)) s += 1;
+    return { n, s };
+  });
+  scored.sort((a, b) => b.s - a.s);
+  const top = scored.filter((x) => x.s > 0).slice(0, limit).map((x) => x.n);
+  return top.length ? top : base.slice(0, limit);
+}
+
+/** Строка с полными реквизитами нормы. */
+export function normLine(n: Norm): string {
+  let s = n.act;
+  if (n.article) s += `, ст. ${n.article}`;
+  if (n.point) s += `, п. ${n.point}`;
+  if (n.text) s += ` — ${n.text.length > 180 ? n.text.slice(0, 180) + "…" : n.text}`;
+  return s;
+}
+
+export function normsPrompt(question: string): string {
+  const norms = relevantNorms(question);
+  if (!norms.length) return "";
+  const lines = norms.map((n) => `- ${normLine(n)}`);
+  return (
+    `\n\nПРОВЕРЕННАЯ БАЗА НОРМ. Это единственные нормы, на которые тебе разрешено ссылаться. ` +
+    `Каждая запись сверена с официальным текстом закона:\n${lines.join("\n")}\n\n` +
+    `ЖЁСТКИЕ ПРАВИЛА:\n` +
+    `1) Ссылайся только на нормы из этого списка, дословно сохраняя название акта, дату, номер, статью (часть, пункт). ` +
+    `Не придумывай номера статей, даты, номера федеральных законов, сроки и суммы.\n` +
+    `2) Не цитируй текст закона дословно — перескажи норму своими словами в 1–2 предложениях, ` +
+    `не приписывай статье содержания, которого в ней нет.\n` +
+    `3) Если нужной нормы в списке нет, не выдумывай ссылку: напиши «точную ссылку уточню по официальному тексту» ` +
+    `и дай официальный поиск https://pravo.gov.ru/proxy/ips/? и поиск КонсультантПлюс https://www.consultant.ru/search/?q= .\n` +
+    `4) Запрещено обещать результат, представлять клиента в суде и говорить, что вы «добьётесь вместе». ` +
+    `Не выдавай себя за адвоката и не гарантируй выигрыш.`
+  );
+}
+
+/** Дополнение к промпту: какие ссылки модель обязана убрать или заменить. */
+export function citationFixPrompt(bad: FoundCite[]): string {
+  const uniq = [
+    ...new Set(
+      bad.map((b) =>
+        `${b.act}${b.article ? `, ст. ${b.article}` : ""}${b.point ? `, п. ${b.point}` : ""}`,
+      ),
+    ),
+  ];
+  return (
+    `\n\nВНИМАНИЕ: в предыдущем ответе есть ссылки, которых нет в проверенной базе: ${uniq.join("; ")}. ` +
+    `Убери их или замени на нормы из списка выше. Если подходящей нормы в списке нет — напиши ` +
+    `«точную ссылку уточню по официальному тексту» и дай официальный поиск ` +
+    `https://pravo.gov.ru/proxy/ips/? и поиск КонсультантПлюс https://www.consultant.ru/search/?q= .`
+  );
+}
+
+/** Дописывает к ответу предупреждение о ссылках, которых нет в проверенной базе. */
+export function citationWarning(answer: string): string {
+  const bad = unverifiedCitations(answer);
+  if (!bad.length) return answer;
+  const uniq = [
+    ...new Set(bad.map((b) => `${b.act}${b.article ? `, ст. ${b.article}` : ""}${b.point ? `, п. ${b.point}` : ""}`)),
+  ];
+  return (
+    answer +
+    `\n\nПроверка ссылок: перечисленные ниже нормы не подтверждены по официальному тексту, поэтому их содержание уточняйте сами: ${uniq.join("; ")}.\n` +
+    `Официальный поиск: https://pravo.gov.ru/proxy/ips/?\nПоиск КонсультантПлюс: https://www.consultant.ru/search/?q=`
+  );
+}

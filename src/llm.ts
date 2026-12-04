@@ -1,0 +1,207 @@
+const GROQ_URL = "https://api.groq.com/openai/v1/chat/completions";
+const GROQ_AUDIO_URL = "https://api.groq.com/openai/v1/audio/transcriptions";
+const POLLINATIONS_URL = "https://text.pollinations.ai/";
+
+export type LlmResult = { text: string; provider: string };
+
+export function hasGroq(): boolean {
+  return Boolean(process.env.GROQ_API_KEY);
+}
+
+async function fetchWithRetry(url: string, init: RequestInit, attempts = 4, timeoutMs = 60_000): Promise<Response> {
+  let lastErr: unknown = null;
+  for (let i = 0; i < attempts; i++) {
+    try {
+      const res = await fetch(url, { ...init, signal: AbortSignal.timeout(timeoutMs) });
+      if (res.ok) return res;
+      if (res.status < 500 && res.status !== 429) return res;
+      lastErr = new Error(`http ${res.status}`);
+      if (res.status === 429) {
+        // лимит токенов в минуту: ждём дольше
+        if (i < attempts - 1) await new Promise((r) => setTimeout(r, 12000 * (i + 1)));
+        continue;
+      }
+    } catch (e) {
+      lastErr = e;
+    }
+    if (i < attempts - 1) await new Promise((r) => setTimeout(r, 800 * (i + 1)));
+  }
+  throw lastErr instanceof Error ? lastErr : new Error(String(lastErr));
+}
+
+/** Groq, если есть ключ, иначе бесплатный Pollinations (без ключа). */
+export async function generate(system: string, user: string): Promise<LlmResult> {
+  const groq = process.env.GROQ_API_KEY;
+  if (groq) {
+    const models = [process.env.GROQ_MODEL, "openai/gpt-oss-120b", "openai/gpt-oss-20b"].filter(
+      (m): m is string => Boolean(m),
+    );
+    for (const model of models) {
+      try {
+        const r = await fetchWithRetry(GROQ_URL, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${groq}` },
+          body: JSON.stringify({
+            model,
+            messages: [
+              { role: "system", content: system },
+              { role: "user", content: user },
+            ],
+            temperature: 0.4,
+            max_tokens: 2200,
+          }),
+        });
+        if (r.ok) {
+          const j = (await r.json()) as any;
+          const text = j?.choices?.[0]?.message?.content;
+          if (text) return { text: String(text).trim(), provider: `groq:${model}` };
+        }
+      } catch {
+        /* запасной провайдер */
+      }
+    }
+  }
+  const models = ["openai-fast", "openai", "mistral"];
+  let lastErr: unknown = null;
+  for (const model of models) {
+    try {
+      const r = await fetchWithRetry(
+        POLLINATIONS_URL,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            model,
+            messages: [
+              { role: "system", content: system },
+              { role: "user", content: user },
+            ],
+            seed: 42,
+            private: true,
+          }),
+        },
+        2,
+        60_000
+      );
+      const raw = await r.text();
+      let text = "";
+      try {
+        const j = JSON.parse(raw) as any;
+        text = typeof j === "string" ? j : j?.choices?.[0]?.message?.content;
+      } catch {
+        text = raw.slice(0, 4000);
+      }
+      const clean = String(text || "").trim();
+      if (clean && !/Free limit reached|get unlimited replies|enter\.pollinations/i.test(clean)) {
+        return { text: clean, provider: `pollinations:${model}` };
+      }
+    } catch (e) {
+      lastErr = e;
+    }
+  }
+  throw lastErr instanceof Error ? lastErr : new Error("generation failed");
+}
+
+/**
+ * Распознаёт речь через Groq Whisper.
+ * Язык не задаётся жёстко: Whisper определяет его сам (ru, en, es, zh, ar и др.),
+ * переданный lang используется только как подсказка.
+ */
+export async function transcribeAudio(buf: Buffer, filename = "audio.mp3", lang?: string): Promise<string> {
+  const key = process.env.GROQ_API_KEY;
+  if (!key) throw new Error("GROQ_API_KEY is not set");
+  const form = new FormData();
+  form.append("file", new Blob([new Uint8Array(buf)], { type: "audio/mpeg" }), filename);
+  form.append("model", process.env.GROQ_WHISPER_MODEL || "whisper-large-v3-turbo");
+  if (lang && lang !== "ru") form.append("language", lang);
+  const r = await fetchWithRetry(
+    GROQ_AUDIO_URL,
+    { method: "POST", headers: { Authorization: `Bearer ${key}` }, body: form },
+    3,
+    120_000
+  );
+  if (!r.ok) throw new Error(`groq transcription failed: ${r.status}`);
+  const j = (await r.json()) as any;
+  const text = String(j?.text || "").trim();
+  if (!text) throw new Error("empty transcription");
+  return text;
+}
+
+/**
+ * Описывает изображение через vision-модель Groq.
+ * Если передан prompt — используется он (в нём можно задать язык ответа).
+ */
+export async function describeImage(base64: string, prompt?: string): Promise<string> {
+  const key = process.env.GROQ_API_KEY;
+  if (!key) throw new Error("GROQ_API_KEY is not set");
+  const models = (process.env.GROQ_VISION_MODEL || "qwen/qwen3.8-27b")
+    .split(",")
+    .map((m) => m.trim())
+    .filter(Boolean);
+  const question =
+    prompt ||
+    "Опиши изображение по-русски, кратко и по делу (2–4 предложения). Если на изображении текст — выпиши его. Если это скриншот оплаты — назови сервис, сумму и признаки оплаты.";
+  let lastErr: unknown = null;
+  for (const model of models) {
+    try {
+      const r = await fetchWithRetry(
+        GROQ_URL,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${key}` },
+          body: JSON.stringify({
+            model,
+            messages: [
+              {
+                role: "user",
+                content: [
+                  { type: "text", text: question },
+                  { type: "image_url", image_url: { url: `data:image/jpeg;base64,${base64}` } },
+                ],
+              },
+            ],
+            temperature: 0.3,
+            max_tokens: 700,
+          }),
+        },
+        2,
+        90_000
+      );
+      if (!r.ok) {
+        lastErr = new Error(`groq vision failed for ${model}: ${r.status}`);
+        continue;
+      }
+      const j = (await r.json()) as any;
+      const text = String(j?.choices?.[0]?.message?.content || "").trim();
+      if (text) return text;
+      lastErr = new Error(`empty vision answer for ${model}`);
+    } catch (e) {
+      lastErr = e;
+    }
+  }
+  throw lastErr instanceof Error ? lastErr : new Error(String(lastErr));
+}
+
+/**
+ * Определение языка через LLM — запасной путь, когда по словам и алфавиту
+ * язык определить не удалось (например, короткая фраза на французском).
+ */
+export async function detectLanguageLLM(text: string): Promise<string> {
+  const t = (text || "").trim().slice(0, 400);
+  if (!t) return "ru";
+  const r = await generate(
+    "Определи язык сообщения. Ответь одним кодом из списка: ru, be, en, de, fr, es, zh, ar. Ничего больше не пиши.",
+    t
+  );
+  const m = (r.text || "").toLowerCase().match(/\b(ru|be|en|de|fr|es|zh|ar)\b/);
+  return m ? m[1] : "ru";
+}
+
+/** Перевод текста через LLM — используется для сервисных текстов на языке клиента. */
+export async function translate(text: string, lang: string): Promise<string> {
+  const r = await generate(
+    `Переведи текст на язык "${lang}". Сохрани структуру, форматирование и все числа без изменений. Верни только перевод.`,
+    text
+  );
+  return r.text || text;
+}

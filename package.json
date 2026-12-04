@@ -1,0 +1,16 @@
+{
+  "type": "module",
+  "dependencies": {
+    "@hono/node-server": "^2.1.11",
+    "grammy": "^1",
+    "hono": "^4",
+    "msedge-tts": "^2.1.1",
+    "pdf-parse": "1.1.1",
+    "pdfkit": "^0.21.0",
+    "xlsx": "^0.18.5"
+  },
+  "devDependencies": {
+    "@types/bun": "^1",
+    "@types/pdfkit": "^0.17.7"
+  }
+}
