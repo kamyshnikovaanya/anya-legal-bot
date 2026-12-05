@@ -58,6 +58,7 @@ import { pickArea } from "./promo";
 import { pickImage } from "./pool";
 import { postTopicFrom, pollTopicFrom, isBarePostCommand, isBarePollCommand, isYes, isNo } from "./cmdparse";
 import { fiscalStatusText, fiscalSmsStart, fiscalSmsCode, registerOrderReceipt, newIncomes, markIncomeSeen } from "./fiscal";
+import { listIncomes } from "./mytax";
 import { lawyerSystem, loadHistory, saveTurn, historyText, checkQuality, qualityFixPrompt } from "./lawyer";
 import {
   normsPrompt,
@@ -80,6 +81,9 @@ import { looksLikeBankNotice, parseBankNotice } from "./sms";
 import { robokassaConfig, paymentLink } from "./robokassa";
 import { createPayApp } from "./payroutes";
 import { findLawyersInCity, geocodeCity, lawyerIntent, lawyersReply } from "./lawyers";
+// Автосценарий «ГАЙД» (лид-магнит → касания 24/72 ч → оплата 990 ₽).
+import { initGaid, gaidHandleText, gaidHandleStart, gaidHandleCallback, gaidSweep } from "./gaidwire";
+import { gaidStatsText } from "./gaid";
 
 /** Идея, которую бот предложил Анне и ждёт подтверждения. */
 const pendingPost = new Map<number, PostIdea>();
@@ -1279,6 +1283,9 @@ async function applyClientStatement(
 async function handleText(chatId: number, userId: number, username: string, text: string, fromMedia = false) {
   let lang = userLang(userId);
 
+  // Сценарий «ГАЙД»: кодовое слово — сразу ссылка на лид-магнит.
+  if (await gaidHandleText(chatId, userId, username, text)) return;
+
   // Клиент отвечает на «Опишите ситуацию» после кнопки бесплатной диагностики.
   if ((kvGet(`diagwait:${userId}`) || "") === "1" && !isAdminUser(userId) && text.trim().length >= 15) {
     kvSet(`diagwait:${userId}`, "");
@@ -1323,6 +1330,7 @@ async function handleText(chatId: number, userId: number, username: string, text
       if (cmd === "stats") {
         const s = stats();
         await sendLong(chatId, `Заказов: ${s.total}, оплачено: ${s.paid}, выручка: ${money(s.revenue)}, клиентов: ${s.clients}`);
+        await sendLong(chatId, gaidStatsText());
         return;
       }
       if (cmd === "orders") {
@@ -2276,6 +2284,13 @@ bot.command("start", async (ctx) => {
   const id = ctx.from!.id;
   const lang = userLang(id);
   try {
+    // Диплинки сценария: start=lead_magnet и start=buy_faceless.
+    const raw = ctx.msg?.text || "";
+    const payload = /^\/start(?:@\w+)?\s+(\S+)/.exec(raw)?.[1] || "";
+    if (payload && await gaidHandleStart(id, ctx.chat.id, payload, ctx.from!.username || "")) {
+      await sendMenu(id);
+      return;
+    }
     await sendLong(id, await ui(lang, id, "start"));
     await sendLong(id, await localized(bio(lang), lang));
     await sendMenu(id);
@@ -2408,6 +2423,8 @@ bot.on("callback_query:data", async (ctx) => {
   }
   if (!data) return;
   try {
+    // Сценарий «ГАЙД»: кнопка выбора ниши.
+    if (await gaidHandleCallback(ctx.from!.id, ctx.chat!.id, data)) return;
     await handleCallback(ctx, data);
   } catch (e) {
     console.error("callback_query", e);
@@ -2892,6 +2909,7 @@ const guardDeps: GuardDeps = {
 
 app.get("/cron", async (c) => {
   await sweepPayments();
+  await gaidSweep();
   await remindUnpaid();
   await remindSubs();
   await runChannelCycle();
@@ -2917,6 +2935,28 @@ app.get("/guard", async (c) => {
 });
 
 await bot.init();
+
+// Автосценарий «ГАЙД»: зависимости для лид-магнита, касаний и подтверждения оплаты.
+initGaid({
+  send: (chatId, text) => sendLong(chatId, text),
+  sendDocument: async (chatId, name, data, caption) => {
+    await bot.api.sendDocument(chatId, new InputFile(new Uint8Array(data)), caption ? { caption } : undefined);
+  },
+  sendButtons: async (chatId, text, buttons) => {
+    await bot.api.sendMessage(chatId, text, {
+      reply_markup: { inline_keyboard: [buttons.map((b) => [{ text: b.text, callback_data: b.callback }])] } as any,
+    });
+  },
+  notifyAdmin: (text) => sendLong(ADMIN_ID, text),
+  payPhone: () => payConfig().phone,
+  payName: () => payConfig().name,
+  payBank: () => payConfig().bank,
+  listFnsIncomes: async () => {
+    const res = await listIncomes(200);
+    if (!res.ok) return [];
+    return res.data.map((i) => ({ uuid: i.uuid, amount: i.amount, ts: i.ts }));
+  },
+});
 
 // Авто-опрос банка по API — дополнительный канал. Если ключи SBER_* не заданы,
 // пишем об этом один раз при старте: остальные пути (ФНС «Мой налог», выписка,
@@ -2979,6 +3019,7 @@ async function remindSubs(): Promise<void> {
 
 setInterval(() => {
   sweepPayments().catch(() => {});
+  gaidSweep().catch(() => {});
   remindUnpaid().catch(() => {});
   remindSubs().catch(() => {});
   runChannelCycle().catch(() => {});
