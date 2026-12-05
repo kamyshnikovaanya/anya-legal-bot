@@ -15,12 +15,12 @@ import { activeSub, chargeSub, startSub, closeExpiredSubs, subsToRemind, markSub
 import { startFlow, getFlow, clearFlow, saveAnswers } from "./state";
 import { degradedLegalAnswer, normsForTopic } from "./degrade";
 import { splitText } from "./split";
-import { findPayment, findPaymentForOrder, markMatched, parseStatementFile, addStatement, statementSummary } from "./statement";
+import { findPayment, findPaymentForOrder, markMatched, parseStatementFile, parseText, addStatement, statementSummary } from "./statement";
 import { fetchIncoming, isSeen, markSeen, sberConfigured } from "./sber";
 import { isProcessed, markProcessed, payKey } from "./idempotency";
-import { priceForOrder, waitingDays, payableTotal, moneyFmt, quotedTotal, escalationNotice, priceLadder } from "./pricing";
+import { priceForOrder, waitingDays, payableTotal, moneyFmt, quotedTotal, escalationNotice, priceLadder, round2 } from "./pricing";
 import { receiptData, buildReceiptPdf, receiptText } from "./receipt";
-import { detectKind, looksLikeStatement, buildRequestText, clipForBrief, RECOGNIZE_FAILED, IMAGE_FAILED } from "./incoming";
+import { detectKind, looksLikeStatement, textLooksLikeStatement, buildRequestText, clipForBrief, RECOGNIZE_FAILED, IMAGE_FAILED } from "./incoming";
 import {
   detectLanguage, paymentLine, payConfig, t, unsupportedLangReply,
   replyForKind as replyForKindLocalized, langLabel, LANG_NAMES, SUPPORTED, type Lang,
@@ -74,6 +74,8 @@ import {
 } from "./lawbase";
 import { sanitizePost } from "./posttext";
 import { matchOrderByAmount, acceptableAmounts } from "./ordermatch";
+import { menuAction } from "./menu";
+import { parseClientClaim, matchClientClaim } from "./clientpay";
 import { looksLikeBankNotice, parseBankNotice } from "./sms";
 import { robokassaConfig, paymentLink } from "./robokassa";
 import { createPayApp } from "./payroutes";
@@ -194,9 +196,48 @@ function isAdminUser(userId: number): boolean {
   return (ADMIN_ID && userId === ADMIN_ID) || isAdmin(userId);
 }
 
+/**
+ * Длинный ответ: режем на части по 3500 символов.
+ * Клавиатуру (reply_markup) вешаем только на ПЕРВЫЙ чанк — иначе Telegram
+ * покажет её дважды, а на второй части кнопка «повиснет» без текста.
+ */
 async function sendLong(chatId: number, text: string, extra: Record<string, unknown> = {}) {
-  for (const chunk of splitText(text)) {
-    await bot.api.sendMessage(chatId, chunk, extra as any);
+  const chunks = splitText(text);
+  for (let i = 0; i < chunks.length; i++) {
+    const extraForChunk: Record<string, unknown> = { ...extra };
+    if (i > 0) delete extraForChunk.reply_markup;
+    await bot.api.sendMessage(chatId, chunks[i], extraForChunk as any);
+  }
+}
+
+/**
+ * Селфи Анны в разделе «Обо мне».
+ * Файл приходит из репозитория (assets/anna_selfie.jpg → $DATA_DIR/anna_selfie.jpg).
+ * Если его нет — показываем обычный портрет (anna.jpg). Ответ всегда картинкой.
+ */
+async function sendSelfie(chatId: number, lang: Lang) {
+  const selfie = process.env.ANNA_SELFIE || "/data/anna_selfie.jpg";
+  const fallback = "/data/anna.jpg";
+  const caption = NAME_FULL;
+  for (const p of [selfie, fallback]) {
+    try {
+      await bot.api.sendPhoto(chatId, new InputFile(p), { caption });
+      return;
+    } catch (e) {
+      console.error("sendSelfie:" + p, (e as Error).message);
+    }
+  }
+  // Файла нет — не молчим: отвечаем текстом.
+  await sendLong(chatId, caption);
+}
+
+/** Ответ на любую ошибку: клиент никогда не остаётся без реакции. */
+async function safeError(chatId: number, withMenu = false) {
+  try {
+    await bot.api.sendMessage(chatId, "Что-то пошло не так, попробуйте ещё раз.");
+    if (withMenu) await sendMenu(chatId);
+  } catch {
+    /* чат недоступен — молча выходим */
   }
 }
 
@@ -1113,6 +1154,128 @@ async function runFreeDiag(chatId: number, userId: number, text: string, lang: L
 const PAY_INTENT =
   /(^|\s)(я\s+)?(уже\s+)?оплатил[аи]?(\s|$|[.!])|перев[её]л[аи]?\s|оплата\s+прошла|перевод\s+сделал|чек\s+об\s+оплате|i\s+(have\s+)?paid|ich\s+habe.{0,20}(bezahlt|überwiesen)/i;
 
+/**
+ * Оплата, о которой сообщил клиент.
+ *
+ * Клиент пишет «перевёл 8000», «сбросил 8 000 ₽», «оплатил по СБП» и т.п.
+ * Сумма сверяется с его неоплаченными заказами (с учётом ежедневного роста цены).
+ * Одних слов «я оплатил» недостаточно: нужна сумма и (время перевода либо файл/скрин
+ * выписки). Подтверждается только факт — из выписки или по совпадению суммы и времени,
+ * названных клиентом. Ничего не выдумывается: если сумма не сошлась — так и говорим.
+ */
+async function handleClientPayment(
+  chatId: number,
+  userId: number,
+  text: string,
+  lang: Lang,
+  open: Order[],
+) {
+  const claim = parseClientClaim(text);
+  const match = matchClientClaim(open, claim);
+  const order = match?.order ?? open[open.length - 1];
+
+  // 1) Есть ли уже строка выписки по этому заказу — тогда это факт, а не слова.
+  const total = payableTotal(order);
+  const row = findPaymentForOrder(
+    order.base_price,
+    total,
+    order.created_at,
+    ESCALATION_PER_DAY,
+    order.kopecks ?? 0,
+    order.id,
+  );
+  if (row) {
+    markMatched(row.id);
+    await confirmPayment(order, row.amount, "сверка по выписке");
+    return;
+  }
+
+  // 2) Клиент назвал сумму — сверяем с заказом.
+  if (!claim.amount) {
+    await sendLong(
+      chatId,
+      await localized(
+        `Спасибо! Платёж пока не подтверждён — банк ещё не прислал выписку по этому заказу.\n\n` +
+        `Как только поступление появится в «Мой налог» или в выписке, доступ к услуге откроется автоматически, и я пришлю чек.\n\n` +
+        `Если хотите, чтобы я проверил прямо сейчас — пришлите номер заказа #${order.id} и сумму перевода или скрин выписки.`,
+        lang,
+      ),
+    );
+    return;
+  }
+
+  if (!match || match.problem) {
+    const now = round2(payableTotal(order));
+    await sendLong(
+      chatId,
+      await localized(
+        `Проверила: перевода на ${money(match?.amount ?? claim.amount)} в выписке пока нет, ` +
+        `и с заказом #${order.id} эта сумма не сошлась (по заказу сейчас ${money(now)}).\n\n` +
+        `Доступ к услуге откроется после фактического поступления — как только банк пришлёт выписку или появится платёж в «Мой налог», я подтвержу оплату, выдам услугу и пришлю чек.\n\n` +
+        `Если вы переводили другую сумму — напишите её (и время перевода) или пришлите скрин выписки.`,
+        lang,
+      ),
+    );
+    return;
+  }
+
+  // 3) Сумма сошлась. Подтверждаем, только если клиент назвал время перевода
+  // (или прислал выписку/скрин — это путь 1). Слова без суммы и времени — не подтверждение.
+  const fresh = claim.ts != null && Date.now() - claim.ts < 7 * 86400_000;
+  if (!fresh) {
+    await sendLong(
+      chatId,
+      await localized(
+        `Сумма ${money(match.amount)} совпала с заказом #${order.id} — спасибо! ` +
+        `Но банк ещё не подтвердил поступление, поэтому доступ откроется через минуту после зачисления: ` +
+        `как только платёж появится в выписке или в «Мой налог», я выдам услугу и пришлю чек.\n\n` +
+        `Чтобы я проверила прямо сейчас, пришлите время перевода или скрин выписки.`,
+        lang,
+      ),
+    );
+    return;
+  }
+
+  await confirmPayment(order, match.amount, `перевод клиента (сумма и время: ${new Date(claim.ts!).toISOString()})`);
+}
+
+/**
+ * Выписка, присланная клиентом.
+ *
+ * Разбирается тем же кодом, что и выписка Анны (src/statement.ts), строки
+ * складываются в базу, и по ним сверяются неоплаченные заказы клиента.
+ * Подтверждение — только по факту строки выписки.
+ */
+async function applyClientStatement(
+  chatId: number,
+  userId: number,
+  lang: Lang,
+  rows: { ts: number; amount: number; payer: string; raw: string }[],
+  source: string,
+) {
+  const n = rows.length ? addStatement(rows) : 0;
+  const mine = openOrders().filter((o) => o.user_id === userId && o.status === "awaiting" && o.base_price > 0);
+  let confirmed = 0;
+  for (const o of mine) {
+    const total = payableTotal(o);
+    const row = findPaymentForOrder(o.base_price, total, o.created_at, ESCALATION_PER_DAY, o.kopecks ?? 0, o.id);
+    if (!row) continue;
+    markMatched(row.id);
+    await confirmPayment(o, row.amount, `сверка по выписке клиента (${source})`);
+    confirmed++;
+  }
+  if (confirmed) return;
+  await sendLong(
+    chatId,
+    await localized(
+      `Выписку получила (строк: ${n}). Проверила ваши неоплаченные заказы — поступления по ним пока нет.\n\n` +
+      `Доступ к услуге откроется автоматически, как только платёж появится в выписке или в «Мой налог»: тогда я выдам услугу и пришлю чек.\n\n` +
+      `Если перевод уже прошёл, но его нет в выписке — напишите сумму и время перевода.`,
+      lang,
+    ),
+  );
+}
+
 async function handleText(chatId: number, userId: number, username: string, text: string, fromMedia = false) {
   let lang = userLang(userId);
 
@@ -1123,12 +1286,11 @@ async function handleText(chatId: number, userId: number, username: string, text
     return;
   }
 
-  // «Я оплатил», «перевёл», «оплата прошла» — сразу сверяем оплату, а не отвечаем по праву.
+  // «Я оплатил», «перевёл 8000», «оплатил по СБП» — сверяем оплату, а не отвечаем по праву.
   if (!isAdminUser(userId) && PAY_INTENT.test(text)) {
     const open = openOrders().filter((o) => o.user_id === userId && o.status === "awaiting" && o.base_price > 0);
-    const last = open[open.length - 1];
-    if (last) {
-      await checkPayment(chatId, userId, last.id, lang);
+    if (open.length) {
+      await handleClientPayment(chatId, userId, text, lang, open);
       return;
     }
   }
@@ -1316,7 +1478,7 @@ async function handleText(chatId: number, userId: number, username: string, text
   }
 
   if (low === "/start" || low.startsWith("/start")) {
-    await bot.api.sendMessage(chatId, await ui(lang, userId, "start"));
+    await sendLong(chatId, await ui(lang, userId, "start"));
     await sendLong(chatId, await localized(bio(lang), lang));
     await sendMenu(chatId);
     return;
@@ -1370,53 +1532,93 @@ async function handleText(chatId: number, userId: number, username: string, text
     return;
   }
   if (low === "/lang" || low.includes("язык")) {
-    await bot.api.sendMessage(chatId, await ui(lang, userId, "lang_menu"), { reply_markup: languageKeyboard() as any });
+    await sendLong(chatId, await ui(lang, userId, "lang_menu"), { reply_markup: languageKeyboard() as any });
     return;
   }
 
-  // Кнопки постоянного меню.
-  if (
-    low === "👩‍💼 кабинет анны" || low === "кабинет анны" || low === "🗂 кабинет" || low === "кабинет" ||
-    low === "кабинет ани" || low === "anna кабинет" || low === "кабинет анны 📁"
-  ) {
-    if (!isAdminUser(userId)) {
-      await sendLong(chatId, "Кабинет доступен только автору канала.");
+  // Кнопки постоянного меню: сравнение по нормализованной подписи
+  // (регистр, «ё», эмодзи, хвостовая пунктуация не важны).
+  const menuHit = menuAction(text);
+  if (menuHit) {
+    const a = menuHit;
+    if (a.kind === "cabinet") {
+      if (!isAdminUser(userId)) {
+        await sendLong(chatId, "Кабинет доступен только автору канала.");
+        return;
+      }
+      await bot.api.sendMessage(chatId, "👩‍💼 Кабинет Анны: продвижение канала. Что делаем?", {
+        reply_markup: cabinetKeyboard() as any,
+      });
       return;
     }
-  }
-  if (
-    (low === "👩‍💼 кабинет анны" || low === "кабинет анны" || low === "🗂 кабинет" || low === "кабинет") &&
-    isAdminUser(userId)
-  ) {
-    await bot.api.sendMessage(chatId, "👩‍💼 Кабинет Анны: продвижение канала. Что делаем?", {
-      reply_markup: cabinetKeyboard() as any,
-    });
-    return;
-  }
-
-  if (low === "📢 канал блога" || low === "канал блога" || low === "канал") {
-    await sendLong(
-      chatId,
-      await localized(
-        "📢 Мой канал «Юридическая помощь | Анна» — @anya_legal_help\n\n" +
-        "Там разборы: как читать договор, как писать претензию, что делать до подписания. " +
-        "Подпишитесь — пригодится, когда столкнётесь с документом.",
-        lang,
-        customLang,
-      ),
-    );
-    return;
-  }
-  if (low === "⚖️ выбрать услугу" || low === "выбрать услугу" || low === "услуги") {
-    await bot.api.sendMessage(chatId, await ui(lang, userId, "category_menu"), { reply_markup: categoryKeyboard() as any });
-    return;
-  }
-
-  // Нажата кнопка отрасли права из постоянного меню.
-  const catByTitle = servicesByCategory().find((c) => c.title.toLowerCase() === low.replace(/ё/g, "е"));
-  if (catByTitle) {
-    await bot.api.sendMessage(chatId, `▸ ${catByTitle.title}`, { reply_markup: serviceKeyboard(catByTitle.category) as any });
-    return;
+    if (a.kind === "help") {
+      await sendLong(chatId, await ui(lang, userId, "help"));
+      await sendMenu(chatId);
+      return;
+    }
+    if (a.kind === "menu") {
+      await sendMenu(chatId);
+      return;
+    }
+    if (a.kind === "prices") {
+      await sendLong(chatId, await localized(priceList(), lang));
+      return;
+    }
+    if (a.kind === "about") {
+      await sendSelfie(chatId, lang);
+      await sendLong(chatId, await localized(bio(lang), lang));
+      await sendMenu(chatId);
+      return;
+    }
+    if (a.kind === "orders") {
+      await sendLong(chatId, await ui(lang, userId, "no_order"));
+      const orders = listOrders().filter((o) => o.user_id === userId).slice(0, 10);
+      if (orders.length) {
+        await sendLong(
+          chatId,
+          orders
+            .map((o) => {
+              const paid = o.status === "paid" || o.status === "issued" || !!o.paid_at;
+              const sum = paid ? o.price : payableTotal(o);
+              return `#${o.id} ${findService(o.service_code)?.title || o.service_code} — ${o.status} — ${money(sum)}`;
+            })
+            .join("\n"),
+        );
+      }
+      return;
+    }
+    if (a.kind === "lang") {
+      await sendLong(chatId, await ui(lang, userId, "lang_menu"), { reply_markup: languageKeyboard() as any });
+      return;
+    }
+    if (a.kind === "channel") {
+      await sendLong(
+        chatId,
+        await localized(
+          "📢 Мой канал «Юридическая помощь | Анна» — @anya_legal_help\n\n" +
+          "Там разборы: как читать договор, как писать претензию, что делать до подписания. " +
+          "Подпишитесь — пригодится, когда столкнётесь с документом.",
+          lang,
+          customLang,
+        ),
+      );
+      return;
+    }
+    if (a.kind === "city_lawyer") {
+      await lawyerBranch(chatId, userId, "найти юриста в моем городе", lang);
+      return;
+    }
+    if (a.kind === "services") {
+      await sendLong(chatId, await ui(lang, userId, "category_menu"), { reply_markup: categoryKeyboard() as any });
+      return;
+    }
+    if (a.kind === "category") {
+      const catInfo = servicesByCategory().find((c) => c.category === a.category);
+      if (catInfo) {
+        await bot.api.sendMessage(chatId, `▸ ${catInfo.title}`, { reply_markup: serviceKeyboard(catInfo.category) as any });
+        return;
+      }
+    }
   }
 
   // Кнопка «🧮 Калькулятор цены» — работает и до оплаты.
@@ -1818,6 +2020,12 @@ async function handleMedia(chatId: number, userId: number, message: Record<strin
         // Модель недоступна — не молчим: разбор соберём по деградационному пути.
         recognized = "";
       }
+      // Скриншот выписки от клиента: распознанный текст разбираем как выписку.
+      if (!isAdminUser(userId) && textLooksLikeStatement(recognized)) {
+        const rows = parseText(recognized);
+        await applyClientStatement(chatId, userId, userLang(userId), rows, "скрин выписки");
+        return;
+      }
       const topic = mediaTopic("фотография", "", message.caption || "", recognized);
       await handleText(chatId, userId, "", topic, true);
     } catch {
@@ -1835,6 +2043,13 @@ async function handleMedia(chatId: number, userId: number, message: Record<strin
         const n = addStatement(rows);
         await sendLong(chatId, `Выписка загружена: строк ${n}. ${statementSummary().count} всего в базе. Проверяю оплаты…`);
         await sweepPayments();
+        return;
+      }
+      // Клиент прислал выписку (PDF/CSV/XLSX/TXT) — разбираем тем же кодом
+      // и сверяем строки с его неоплаченными заказами.
+      if (!isAdminUser(userId) && looksLikeStatement(doc.file_name || "")) {
+        const rows = await parseStatementFile(doc.file_name || "stmt.txt", buf);
+        await applyClientStatement(chatId, userId, userLang(userId), rows, doc.file_name || "выписка");
         return;
       }
       const text = await extractTextFromFile(doc.file_name || "doc.txt", buf);
@@ -2030,25 +2245,37 @@ async function calcStart(chatId: number, userId: number): Promise<void> {
 bot.command("start", async (ctx) => {
   const id = ctx.from!.id;
   const lang = userLang(id);
-  await ctx.reply(await ui(lang, id, "start"));
-  await sendLong(id, await localized(bio(lang), lang));
-  await sendMenu(id);
+  try {
+    await sendLong(id, await ui(lang, id, "start"));
+    await sendLong(id, await localized(bio(lang), lang));
+    await sendMenu(id);
+  } catch (e) {
+    console.error("cmd:start", e);
+    await safeError(id);
+  }
 });
 
 bot.command(["about", "bio", "me"], async (ctx) => {
   const id = ctx.from!.id;
   const lang = userLang(id);
   try {
-    await ctx.replyWithPhoto(new InputFile("/data/anna.jpg"), { caption: NAME_FULL });
-  } catch {
-    await ctx.reply(NAME_FULL);
+    await sendSelfie(id, lang);
+    await sendLong(id, await localized(bio(lang), lang));
+    await sendMenu(id);
+  } catch (e) {
+    console.error("cmd:about", e);
+    await safeError(id);
   }
-  await sendLong(id, await localized(bio(lang), lang));
-  await sendMenu(id);
 });
 
 bot.command(["price", "prices", "services"], async (ctx) => {
-  await ctx.reply(await localized(priceList(), userLang(ctx.from!.id)));
+  const id = ctx.from!.id;
+  try {
+    await sendLong(id, await localized(priceList(), userLang(id)));
+  } catch (e) {
+    console.error("cmd:price", e);
+    await safeError(id);
+  }
 });
 
 bot.command(["calc", "calculator"], async (ctx) => {
@@ -2056,15 +2283,27 @@ bot.command(["calc", "calculator"], async (ctx) => {
 });
 
 bot.command("help", async (ctx) => {
-  await ctx.reply(t(userLang(ctx.from!.id), "help"));
-  await sendMenu(ctx.from!.id);
+  const id = ctx.from!.id;
+  try {
+    await sendLong(id, t(userLang(id), "help"));
+    await sendMenu(id);
+  } catch (e) {
+    console.error("cmd:help", e);
+    await safeError(id);
+  }
 });
 
 bot.command("my", async (ctx) => {
-  const orders = listOrders().filter((o) => o.user_id === ctx.from!.id).slice(0, 10);
-  await ctx.reply(orders.length
-    ? orders.map((o) => `#${o.id} ${findService(o.service_code)?.title || o.service_code} — ${o.status} — ${money(o.price)}`).join("\n")
-    : t(userLang(ctx.from!.id), "no_order"));
+  const id = ctx.from!.id;
+  const orders = listOrders().filter((o) => o.user_id === id).slice(0, 10);
+  try {
+    await sendLong(id, orders.length
+      ? orders.map((o) => `#${o.id} ${findService(o.service_code)?.title || o.service_code} — ${o.status} — ${money(o.price)}`).join("\n")
+      : t(userLang(id), "no_order"));
+  } catch (e) {
+    console.error("cmd:my", e);
+    await safeError(id);
+  }
 });
 
 bot.command(["cabinet", "kabinet", "cab"], async (ctx) => {
@@ -2080,18 +2319,25 @@ bot.command("menu", async (ctx) => {
 });
 
 bot.command("lang", async (ctx) => {
-  await ctx.reply(t(userLang(ctx.from!.id), "lang_menu"), { reply_markup: languageKeyboard() as any });
+  await sendLong(ctx.chat!.id, t(userLang(ctx.from!.id), "lang_menu"), { reply_markup: languageKeyboard() as any });
 });
 
 bot.command(["channel", "kanal"], async (ctx) => {
-  const lang = userLang(ctx.from!.id);
-  await ctx.reply(
-    await localized(
-      "📢 Мой канал «Юридическая помощь | Анна» — @anya_legal_help\n\n" +
-      "Там разборы: как читать договор, как писать претензию, что делать до подписания.",
-      lang,
-    ),
-  );
+  const id = ctx.from!.id;
+  const lang = userLang(id);
+  try {
+    await sendLong(
+      id,
+      await localized(
+        "📢 Мой канал «Юридическая помощь | Анна» — @anya_legal_help\n\n" +
+        "Там разборы: как читать договор, как писать претензию, что делать до подписания.",
+        lang,
+      ),
+    );
+  } catch (e) {
+    console.error("cmd:channel", e);
+    await safeError(id);
+  }
 });
 
 /* Посты и опросы в канале — считаем статистику и голоса. */
@@ -2125,8 +2371,26 @@ bot.on(["channel_post", "edited_channel_post"], async (ctx) => {
 
 bot.on("callback_query:data", async (ctx) => {
   const data = ctx.callbackQuery.data;
-  await ctx.answerCallbackQuery();
+  try {
+    await ctx.answerCallbackQuery();
+  } catch {
+    /* callback мог протухнуть */
+  }
   if (!data) return;
+  try {
+    await handleCallback(ctx, data);
+  } catch (e) {
+    console.error("callback_query", e);
+    try {
+      await ctx.reply("Что-то пошло не так, попробуйте ещё раз.");
+    } catch {
+      /* чат недоступен */
+    }
+  }
+});
+
+/** Обработчик нажатий на кнопки: весь код — внутри, ошибки ловит вызывающий. */
+async function handleCallback(ctx: any, data: string) {
   const parts = data.split(":");
   const kind = parts[0];
   const rawId = parts[1];
@@ -2287,7 +2551,7 @@ bot.on("callback_query:data", async (ctx) => {
       return;
     }
     if (rawId === "stats") {
-      await ctx.reply(await channelStats(bot));
+      await sendLong(ctx.chat!.id, await channelStats(bot));
       return;
     }
     if (rawId === "post" && !rest) {
@@ -2372,20 +2636,20 @@ bot.on("callback_query:data", async (ctx) => {
   if (kind === "lang" && rawId && (SUPPORTED as string[]).includes(rawId)) {
     const lang = rawId as Lang;
     setUserLang(ctx.from!.id, lang);
-    await ctx.reply(await ui(lang, ctx.from!.id, "lang_set", { lang: LANG_NAMES[lang], help: await ui(lang, ctx.from!.id, "help") }));
+    await sendLong(ctx.chat!.id, await ui(lang, ctx.from!.id, "lang_set", { lang: LANG_NAMES[lang], help: await ui(lang, ctx.from!.id, "help") }));
     await sendMenu(ctx.from!.id);
     return;
   }
   if (kind === "cat") {
     if (rawId === "__all" || !rawId) {
-      await ctx.reply(t(userLang(ctx.from!.id), "category_menu"), { reply_markup: categoryKeyboard() as any });
+      await sendLong(ctx.chat!.id, t(userLang(ctx.from!.id), "category_menu"), { reply_markup: categoryKeyboard() as any });
       return;
     }
     const catInfo = servicesByCategory().find((c) => c.category === rawId);
     if (catInfo) {
-      await ctx.reply(`${catInfo.title}`, { reply_markup: serviceKeyboard(catInfo.category) as any });
+      await sendLong(ctx.chat!.id, `${catInfo.title}`, { reply_markup: serviceKeyboard(catInfo.category) as any });
     } else {
-      await ctx.reply(t(userLang(ctx.from!.id), "category_menu"), { reply_markup: categoryKeyboard() as any });
+      await sendLong(ctx.chat!.id, t(userLang(ctx.from!.id), "category_menu"), { reply_markup: categoryKeyboard() as any });
     }
     return;
   }
@@ -2393,7 +2657,8 @@ bot.on("callback_query:data", async (ctx) => {
     const svc = findService(rawId);
     if (!svc) return;
     const lang = userLang(ctx.from!.id);
-    await ctx.reply(await localized(serviceCard(rawId), lang));
+    // Карточка услуги бывает длиннее 4096 символов — режем на части.
+    await sendLong(ctx.chat!.id, await localized(serviceCard(rawId), lang));
     await beginService(ctx.chat!.id, ctx.from!.id, ctx.from!.username || "", rawId, lang);
     return;
   }
@@ -2414,7 +2679,7 @@ bot.on("callback_query:data", async (ctx) => {
     await sendLong(chatId, step.text, { reply_markup: step.keyboard as any });
     return;
   }
-});
+}
 
 bot.on("message:text", async (ctx) => {
   const text = ctx.message.text;
@@ -2455,6 +2720,14 @@ app.get("/health", (c) => c.json({
   paused: isPaused(),
   langs: SUPPORTED,
   guard: guardStatus(),
+  // Авто-опрос банка по API: канал дополнительный, не обязательный.
+  // Оплата определяется тремя независимыми путями: «Мой налог» (ФНС),
+  // выписка (файл/скрин от клиента или Анны) и распознанное банковское SMS.
+  bankPolling: sberConfigured() ? "on" : "off",
+  bankPollingNote: sberConfigured()
+    ? "Авто-опрос банка включён (SBER_* заданы)."
+    : "Авто-опрос банка отключён: не заданы SBER_ACCOUNT_NUMBER/SBER_ACCESS_TOKEN (или SBER_CLIENT_ID/SBER_CLIENT_SECRET). " +
+      "Это дополнительный канал: оплата всё равно определяется по «Мой налог», по выписке (PDF/CSV/XLSX/скрин) и по банковскому SMS.",
 }));
 app.get("/ping", (c) => c.json({ pong: true }));
 app.get("/tg", (c) => c.json({ ok: true, bot: BOT_NAME }));
@@ -2614,6 +2887,16 @@ app.get("/guard", async (c) => {
 });
 
 await bot.init();
+
+// Авто-опрос банка по API — дополнительный канал. Если ключи SBER_* не заданы,
+// пишем об этом один раз при старте: остальные пути (ФНС «Мой налог», выписка,
+// банковское SMS) продолжают работать.
+if (!sberConfigured()) {
+  console.log(
+    "sber: авто-опрос банка отключён (нет SBER_ACCOUNT_NUMBER/SBER_ACCESS_TOKEN или SBER_CLIENT_ID/SBER_CLIENT_SECRET). " +
+      "Оплата определяется по «Мой налог», по выписке (файл/скрин) и по банковскому SMS.",
+  );
+}
 try {
   await bot.api.setMyCommands([
     { command: "start", description: "Начать" },

@@ -1,4 +1,4 @@
-import { SERVICES, CATEGORY_TITLES, DISCLAIMER, servicesByCategory, type Category } from "./catalog";
+import { SERVICES, CATEGORY_TITLES, CATEGORY_SHORT, DISCLAIMER, servicesByCategory, type Category } from "./catalog";
 import { escalationNotice, escalationNoticeShort } from "./pricing";
 import { ESCALATION_PER_DAY } from "./catalog";
 
@@ -10,7 +10,7 @@ export function mainKeyboard(admin = false): {
   resize_keyboard: true;
   is_persistent: true;
 } {
-  const cats = servicesByCategory().map((c) => c.title);
+  const cats = servicesByCategory().map((c) => CATEGORY_SHORT[c.category] ?? c.title);
   const rows: string[][] = [];
   // Кнопка кабинета — первой строкой, чтобы Анна видела её сразу.
   if (admin) rows.push(["👩‍💼 Кабинет Анны"]);

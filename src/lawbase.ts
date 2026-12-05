@@ -17,8 +17,14 @@ export type Norm = {
   date: string;
   num: string;
   article: string;
+  /** Часть КОДЕКСА (ГК РФ ч.1, НК РФ ч.1) — как в реестре актов. */
   part?: string;
+  /** Часть СТАТЬИ (ст. 207, ч. 1) — проверена по официальному тексту. */
+  apart?: string;
+  /** Пункт статьи (ст. 207, п. 2). */
   point?: string;
+  /** Подпункт статьи (ст. 207, п. 2, подп. 3). */
+  subpoint?: string;
   text: string;
   heading?: string;
   aliases?: string[];
@@ -198,6 +204,8 @@ export type FoundCite = {
   article: string;
   point?: string;
   part?: string;
+  /** Часть статьи, если она названа рядом со статьёй. */
+  apart?: string;
   raw: string;
 };
 
@@ -344,7 +352,11 @@ function checkCite(c: FoundCite, base: Norm[]): boolean {
   );
   if (!cands.length) return false;
   return cands.some((n) => {
-    if (c.part && n.part && c.part !== n.part) return false;
+    // «часть» в тексте может означать часть КОДЕКСА (n.part) или часть СТАТЬИ (n.apart).
+    // Совпадение по любому из них — норма корректна; расхождение по обоим — неверно.
+    if (c.part && n.part && n.apart && c.part !== n.part && c.part !== n.apart) return false;
+    if (c.part && !n.part && n.apart && c.part !== n.apart) return false;
+    if (c.part && n.part && !n.apart && c.part !== n.part) return false;
     return true;
   });
 }
@@ -397,27 +409,103 @@ export function inventedActs(text: string): string[] {
 
 
 /**
+ * Номера актов, которые есть в базе, и статьи к каждому из них.
+ * Используется, чтобы вычистить не только выдуманные номера, но и реквизиты
+ * КАКУЮ-ЛИБО статьи этого акта, которой в базе нет.
+ */
+function verifiedArticles(): Map<string, Set<string>> {
+  const m = new Map<string, Set<string>>();
+  for (const n of loadLawbase()) {
+    if (!n.num) continue;
+    const num = n.num.replace(/\s+/g, "");
+    if (!m.has(num)) m.set(num, new Set());
+    if (n.article) m.get(num)!.add(n.article);
+  }
+  return m;
+}
+
+/**
  * Убирает из текста фрагменты с несуществующими реквизитами актов
  * (например «от 28.07.1998 № 149-ФЗ»). Такие ссылки нельзя оставлять клиенту.
  */
 export function stripInventedActs(text: string): string {
-  const inv = inventedActs(text);
-  if (!inv.length) return text;
-  const nums = inv.map((i) => (i.includes("№") ? i.split("№")[1].trim() : i)).filter(Boolean);
-  const dates = inv.map((i) => (i.startsWith("от") ? i.slice(3).split("№")[0].trim() : "")).filter(Boolean);
-  let out = text;
-  for (const n of nums) {
-    out = out
-      .split("\n")
-      .filter((line) => !new RegExp(`№\\s*${n.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`).test(line))
-      .join("\n");
+  // Проверка идёт по нормализованному тексту: дефисы U+2011/U+2013/U+2212 и
+  // неразрывные пробелы приведены к обычным, иначе «№ 214‑ФЗ» не находится.
+  const norm = normalizeText(text);
+  const inv = inventedActs(norm);
+  const arts = verifiedArticles();
+  const esc = (x: string) => x.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const ART_RE = /(?:ст\.?|стать(?:я|и|ю|е|ёй|ями))\s*(\d+(?:\.\d+)?)/gi;
+
+  /** Все номера актов, упомянутые в тексте, с позициями. */
+  const numRe = /№\s*([\d.]+[^\s,;)]*)/g;
+  const mentioned: { num: string; index: number; len: number }[] = [];
+  let nm: RegExpExecArray | null;
+  numRe.lastIndex = 0;
+  while ((nm = numRe.exec(norm))) {
+    mentioned.push({ num: nm[1].replace(/\s+/g, ""), index: nm.index, len: nm[0].length });
   }
-  for (const d of dates) {
-    out = out
-      .split("\n")
-      .filter((line) => !line.includes(`от ${d}`))
-      .join("\n");
+
+  const drop: { from: number; to: number }[] = [];
+  for (const m of mentioned) {
+    const set = arts.get(m.num);
+    // Акт, которого нет в базе, — выдуман: убираем целиком (номер и дату рядом).
+    if (!set) {
+      const before = norm.slice(Math.max(0, m.index - 30), m.index);
+      const after = norm.slice(m.index + m.len, m.index + m.len + 30);
+      let from = m.index;
+      let to = m.index + m.len;
+      const dm1 = before.match(/от\s*\d{2}\.\d{2}\.\d{4}\s*$/);
+      if (dm1) from -= dm1[0].length;
+      const dm2 = after.match(/^\s*от\s*\d{2}\.\d{2}\.\d{4}/);
+      if (dm2) to += dm2[0].length;
+      drop.push({ from, to });
+      continue;
+    }
+    // Акт есть в базе: номер оставляем, только если рядом есть его статья из базы.
+    if (!set.size) continue;
+    const near = norm.slice(Math.max(0, m.index - 240), m.index + 260);
+    const cited = [...near.matchAll(ART_RE)].map((x) => x[1]);
+    if (cited.length && cited.some((a) => set.has(a))) continue;
+    // Реквизиты без подтверждённой статьи клиенту показывать нельзя.
+    const before = norm.slice(Math.max(0, m.index - 30), m.index);
+    const after = norm.slice(m.index + m.len, m.index + m.len + 30);
+    let from = m.index;
+    let to = m.index + m.len;
+    const dm1 = before.match(/от\s*\d{2}\.\d{2}\.\d{4}\s*$/);
+    if (dm1) from -= dm1[0].length;
+    const dm2 = after.match(/^\s*от\s*\d{2}\.\d{2}\.\d{4}/);
+    if (dm2) to += dm2[0].length;
+    drop.push({ from, to });
   }
+
+  let out = norm;
+  for (const d of drop.sort((a, b) => b.from - a.from)) {
+    out = out.slice(0, d.from) + out.slice(d.to);
+  }
+
+  // Строки, в которых не осталось ни одной ссылки на норму, убираем целиком.
+  const hasRef = (line: string) => /№\s*[\d.]|ст\.?\s*\d|стать(?:я|и|ю|е)\s*\d/i.test(line);
+  out = out
+    .split("\n")
+    .filter((line) => hasRef(line) || !/№|ст\.|стать/i.test(line))
+    .join("\n");
+  out = out
+    .split("\n")
+    .map((line) =>
+      line
+        .replace(/[(\[]\s*[)\]]/g, "")
+        .replace(/\s{2,}/g, " ")
+        .replace(/\s+([,.;:])/g, "$1")
+        .replace(/([,.;:])\s*([,.;:])/g, "$1")
+        .replace(/\s*([,.;:])\s*$/, "")
+        .trim(),
+    )
+    .filter((line) => line.length > 0)
+    .join("\n");
+  // Одинокие «от ДД.ММ.ГГГГ» без номера — тоже убираем: реквизиты без акта бессмысленны.
+  out = out.replace(/(?:^|\s)от\s*\d{2}\.\d{2}\.\d{4}(?![0-9])/g, "");
+  out = out.replace(/\s{2,}/g, " ");
   return out.replace(/\n{3,}/g, "\n\n").trim();
 }
 
@@ -512,21 +600,34 @@ export function relevantNorms(question: string, limit = 16): Norm[] {
     perAct.set(key, cnt + 1);
     picked.push(x.n);
   }
-  return picked.length ? picked : base.slice(0, limit);
+  // Если по вопросу не нашлось НИ ОДНОЙ нормы — не подставляем нормы из чужой отрасли.
+  // Пустой список: вызывающий код скажет клиенту, что точной нормы в проверенной базе нет.
+  return picked;
 }
 
 /** Строка с полными реквизитами нормы. */
 export function normLine(n: Norm): string {
   let s = n.act;
   if (n.article) s += `, ст. ${n.article}`;
+  if (n.apart) s += `, ч. ${n.apart}`;
   if (n.point) s += `, п. ${n.point}`;
+  if (n.subpoint) s += `, подп. ${n.subpoint}`;
   if (n.text) s += ` — ${n.text.length > 180 ? n.text.slice(0, 180) + "…" : n.text}`;
   return s;
 }
 
 export function normsPrompt(question: string): string {
   const norms = relevantNorms(question);
-  if (!norms.length) return "";
+  if (!norms.length) {
+    return (
+      `\n\nПРОВЕРЕННАЯ БАЗА НОРМ: по вашему вопросу в проверенной базе нет точной нормы. ` +
+      `Ты НЕ имеешь права ссылаться на статьи, которых нет в списке, и НЕ имеешь права подставлять нормы ` +
+      `из смежной отрасли. Напиши прямо: «в проверенной базе нет точной нормы, уточню по официальному тексту» ` +
+      `и дай официальный поиск https://pravo.gov.ru/proxy/ips/? и поиск КонсультантПлюс https://www.consultant.ru/search/?q= . ` +
+      `При этом дай общий разбор: что регулирует вопрос, куда обращаться, какие документы собрать, ` +
+      `какие последствия и как добиться результата — без конкретных номеров статей.`
+    );
+  }
   const lines = norms.map((n) => `- ${normLine(n)}`);
   return (
     `\n\nПРОВЕРЕННАЯ БАЗА НОРМ. Это единственные нормы, на которые тебе разрешено ссылаться. ` +
@@ -682,10 +783,21 @@ export function sourcesBlock(answer: string): string {
     const key = `${n.act}|${n.url || ""}`;
     if (seen.has(key)) continue;
     seen.add(key);
-    lines.push(`• ${n.act}${n.url ? ` — ${n.url}` : ` — ${PRAVO_SEARCH}`}`);
+    // Рядом с рабочей ссылкой на текст — каноническая ссылка на официальный
+    // поиск pravo.gov.ru по этому акту: клиент может проверить норму сам.
+    const query = encodeURIComponent(n.act.replace(/ от \d\d\.\d\d\.\d{4}.*$/u, "").trim());
+    const pravo = `${PRAVO_SEARCH}${query}`;
+    lines.push(`• ${n.act}${n.url ? ` — ${n.url}` : ""} — официальный поиск: ${pravo}`);
   }
-  if (!lines.length) return "";
-  return `\n\nИсточники (полные реквизиты и рабочие ссылки):\n${lines.join("\n")}`;
+  if (!lines.length) {
+    // Норм в базе не нашлось — всё равно даём оба официальных поиска.
+    return `\n\nИсточники:\n• Официальный поиск нормативных актов: ${PRAVO_SEARCH}\n• Поиск КонсультантПлюс: ${CONSULTANT_SEARCH}`;
+  }
+  return (
+    `\n\nИсточники (полные реквизиты и рабочие ссылки):\n${lines.join("\n")}\n` +
+    `• Официальный поиск нормативных актов: ${PRAVO_SEARCH}\n` +
+    `• Поиск КонсультантПлюс: ${CONSULTANT_SEARCH}`
+  );
 }
 
 /** Ссылка должна быть рядом с цитатой; реквизиты добавляем, только если их нет рядом. */

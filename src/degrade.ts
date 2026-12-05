@@ -211,8 +211,10 @@ export function normsForTopic(topic: string, limit = 6): Norm[] {
 export function fullNormLine(n: Norm): string {
   let s = n.act;
   if (n.article) s += `, ст. ${n.article}`;
-  if (n.part) s += `, ч. ${n.part}`;
+  if (n.apart) s += `, ч. ${n.apart}`;
+  if (n.part) s += ` (часть ${n.part} кодекса)`;
   if (n.point) s += `, п. ${n.point}`;
+  if (n.subpoint) s += `, подп. ${n.subpoint}`;
   if (n.heading) s += ` «${n.heading}»`;
   return s;
 }

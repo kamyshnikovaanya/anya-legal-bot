@@ -243,6 +243,16 @@ export function diffSnapshots(base: GuardSnapshot, cur: GuardSnapshot, adminsNow
     }
   }
 
+  // Право удаления сообщений: если у бота оно появилось (или исчезло) — сообщаем Анне.
+  if (base.available && base.botCanDelete !== cur.botCanDelete) {
+    changes.push({
+      code: "bot_can_delete",
+      text: cur.botCanDelete
+        ? `У бота появилось право удаления сообщений в канале (раньше — нет). Проверьте, что это нужно.`
+        : `У бота исчезло право удаления сообщений в канале.`,
+    });
+  }
+
   if (cur.ownerId !== null && base.ownerId !== null && cur.ownerId !== base.ownerId) {
     changes.push({
       code: "owner_changed",
@@ -357,6 +367,7 @@ export function guardStatus() {
           adminCount: base.adminCount,
           botCanPost: base.botCanPost,
           botCanEdit: base.botCanEdit,
+          botCanDelete: base.botCanDelete,
         }
       : null,
     current: last
@@ -371,6 +382,7 @@ export function guardStatus() {
           botStatus: last.botStatus,
           botCanPost: last.botCanPost,
           botCanEdit: last.botCanEdit,
+          botCanDelete: last.botCanDelete,
         }
       : null,
     lastAlert: alert ?? null,
@@ -390,7 +402,7 @@ export function guardAlertText(changes: GuardChange[], snap: GuardSnapshot): str
     `• ссылка: ${snap.isPublic && snap.username ? `t.me/${snap.username}` : "приватный, только по ссылке-приглашению"}`,
     `• владелец: ${snap.ownerId ?? "неизвестен"}${snap.ownerUsername ? ` (@${snap.ownerUsername})` : ""}`,
     `• администраторов: ${snap.adminCount}`,
-    `• бот: ${snap.botStatus}, публикация — ${snap.botCanPost ? "да" : "нет"}, редактирование — ${snap.botCanEdit ? "да" : "нет"}`,
+    `• бот: ${snap.botStatus}, публикация — ${snap.botCanPost ? "да" : "нет"}, редактирование — ${snap.botCanEdit ? "да" : "нет"}, удаление — ${snap.botCanDelete ? "да" : "нет"}`,
     "",
     "Я ничего не менял: ни постов, ни прав, ни настроек. Это только предупреждение.",
     "Что делать: открыть канал → «Управление» → «Администраторы» и проверить права.",

@@ -31,6 +31,8 @@ export type OrderLike = {
  * Рост всегда считается от БАЗОВОЙ цены, копейки прибавляются к итогу.
  */
 export function payableTotal(order: OrderLike, now: number = Date.now()): number {
+  // Бесплатная услуга (база 0): рост цены не начисляется никогда.
+  if (!order.base_price || order.base_price <= 0) return 0;
   const days = waitingDays(order.created_at, now);
   const kop = Math.max(0, Math.min(99, order.kopecks ?? 0));
   return round2(order.base_price + days * ESCALATION_PER_DAY + kop / 100);
@@ -53,6 +55,10 @@ export function round2(n: number): number {
 export function priceForOrder(order: OrderLike, now: number = Date.now()): PriceBreakdown {
   const paid = !!order.paid_at || order.status === "paid" || order.status === "issued";
   const base = order.base_price;
+  if (!base || base <= 0) {
+    // Бесплатная услуга: ни базы, ни роста, ни копеек.
+    return { base, escalationDays: 0, escalation: 0, kopecks: 0, total: 0, paid, locked: paid };
+  }
   const kop = Math.max(0, Math.min(99, order.kopecks ?? 0));
   if (paid) {
     return { base, escalationDays: 0, escalation: 0, kopecks: kop, total: round2(base + kop / 100), paid: true, locked: true };

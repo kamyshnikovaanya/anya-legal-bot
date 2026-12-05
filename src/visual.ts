@@ -125,6 +125,8 @@ async function compose(background: string, out: string, seed: number): Promise<b
 }
 
 const HASH_KEY = "promo:gen_hashes";
+/** Отпечатки СГЕНЕРИРОВАННЫХ файлов — отдельный ключ, сравнение по картинке, а не по имени. */
+const GEN_DHASH_KEY = "promo:gen_dhashes";
 
 /** Отпечаток картинки 8×8 — чтобы замечать визуально одинаковые кадры. */
 async function dhash(file: string): Promise<string> {
@@ -160,7 +162,18 @@ export async function tooSimilar(file: string, minDistance = 8): Promise<boolean
   const h = await dhash(file);
   if (!h) return false;
   const seen = (kvGet(HASH_KEY) || "").split("|||").filter(Boolean);
-  return seen.some((s) => hamming(s, h) < minDistance);
+  const gen = (kvGet(GEN_DHASH_KEY) || "").split("|||").filter(Boolean);
+  return [...seen, ...gen].some((s) => hamming(s, h) < minDistance);
+}
+
+/** Запоминает отпечаток СГЕНЕРИРОВАННОГО файла (по картинке, а не по имени). */
+export async function rememberGeneratedHash(file: string): Promise<void> {
+  const h = await dhash(file);
+  if (!h) return;
+  const gen = (kvGet(GEN_DHASH_KEY) || "").split("|||").filter(Boolean);
+  if (gen.includes(h)) return;
+  gen.push(h);
+  kvSet(GEN_DHASH_KEY, gen.slice(-60).join("|||"));
 }
 
 /** Запоминает отпечаток опубликованной картинки. */
@@ -198,6 +211,9 @@ export async function generateThemedImage(topic: string): Promise<string | null>
       if (!ok) return null;
       // Кадр не должен повторять уже опубликованные — иначе берём другой.
       if (await tooSimilar(out)) continue;
+      // Отпечаток generated-файла — отдельный ключ: сравнение по картинке,
+      // а не по имени файла (имя уникально всегда, картинка — нет).
+      await rememberGeneratedHash(out);
       markHash(hash);
       return out;
     }
