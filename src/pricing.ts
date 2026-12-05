@@ -93,7 +93,8 @@ export type CalcQuote = {
  * отдельной формулы роста здесь нет, чтобы расхождений с заказами не было.
  */
 export function calcQuote(base: number, days: number, now: number = Date.now()): CalcQuote {
-  const d = Math.max(0, Math.floor(days));
+  // Бесплатная услуга (база 0) недорожает: рост начисляется только от базовой цены.
+  const d = base <= 0 ? 0 : Math.max(0, Math.floor(days));
   const order: OrderLike = {
     base_price: base,
     created_at: now - d * DAY,
@@ -149,6 +150,21 @@ export function escalationNotice(total: number): string {
     `за каждый полный день ожидания (завтра к оплате — ${moneyFmt(round2(total + ESCALATION_PER_DAY))}). ` +
     `Сейчас к оплате — ${moneyFmt(total)}.`
   );
+}
+
+/**
+ * Лестница цены для клиента: сколько стоит сегодня, завтра и в следующие дни.
+ * Считается той же формулой, что и заказы, — расхождений быть не может.
+ */
+export function priceLadder(base: number, days = 3): string {
+  if (base <= 0) return "✅ Эта услуга бесплатная — роста цены нет.";
+  const lines: string[] = [];
+  for (let d = 0; d <= Math.max(0, days); d++) {
+    const sum = quotedTotal({ base_price: base, created_at: 0, status: "draft", kopecks: 0 }, d);
+    const when = d === 0 ? "сегодня" : d === 1 ? "завтра" : `через ${d} ${pluralDays(d)}`;
+    lines.push(`• ${when}: ${moneyFmt(sum)}`);
+  }
+  return lines.join("\n");
 }
 
 /** Предупреждение о росте цены без указания суммы (для каталога услуг). */

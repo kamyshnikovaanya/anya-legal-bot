@@ -65,7 +65,18 @@ if [ -z "${tables// }" ]; then
 fi
 log "снимок базы: таблицы [$(echo "$tables" | tr '\n' ' ')], $(counts "$tmp/legal-bot.sqlite")"
 
-tar czf "$tmp/snapshot.tgz" -C "$tmp" legal-bot.sqlite
+# Refresh-токен ФНС кладём в снимок ТОЛЬКО в зашифрованном виде (fns_refresh_token.enc).
+# Он и так зашифрован ключом FNS_ENC_KEY, а сам архив — ключом DATA_ENC_KEY.
+# Это нужно, потому что ФНС ротирует токен: после перезапуска job'а
+# бот должен продолжить с актуальным токеном, а не со старым секретом.
+if [ -f "$DATA_DIR/fns_refresh_token.enc" ]; then
+  cp -f "$DATA_DIR/fns_refresh_token.enc" "$tmp/fns_refresh_token.enc"
+  log "в снимок добавлен зашифрованный refresh-токен ФНС ($(wc -c < "$tmp/fns_refresh_token.enc") байт)"
+else
+  log "файла $DATA_DIR/fns_refresh_token.enc нет — в снимок токен не попал"
+fi
+
+tar czf "$tmp/snapshot.tgz" -C "$tmp" legal-bot.sqlite $([ -f "$tmp/fns_refresh_token.enc" ] && echo fns_refresh_token.enc)
 if [ ! -s "$tmp/snapshot.tgz" ]; then
   log "tar не собрал архив — снимок пропущен"
   exit 0

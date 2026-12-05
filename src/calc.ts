@@ -71,17 +71,18 @@ export function calcText(svc: Service, days: number, admin: boolean): string {
     `🧮 ${svc.emoji} ${svc.title}`,
     "",
     `Базовая цена: ${moneyFmt(q.base)}`,
-    `Ждёте: ${q.days} ${pluralDays(q.days)}`.replace("Ждёте: 0 дней", "Ожидание ещё не началось (0 полных дней)"),
-    `Рост за ожидание: +${moneyFmt(q.escalation)} (${moneyFmt(ESCALATION_PER_DAY)} за полный день)`,
-    "",
-    `К оплате сегодня: ${moneyFmt(q.total)}`,
-    `Если не оплатить сегодня, завтра: ${moneyFmt(q.tomorrow)}`,
-    "",
-    q.notice,
+    `Ждёте: ${days} ${pluralDays(days)}`.replace("Ждёте: 0 дней", "Ожидание ещё не началось (0 полных дней)"),
   ];
-  if (svc.price <= 0) {
-    lines.push("", "Эта услуга бесплатная — роста цены нет.");
+  if (svc.price > 0) {
+    lines.push(
+      `Рост за ожидание: +${moneyFmt(q.escalation)} (${moneyFmt(ESCALATION_PER_DAY)} за полный день)`,
+      "",
+      `К оплате сегодня: ${moneyFmt(q.total)}`,
+      `Если не оплатить сегодня, завтра: ${moneyFmt(q.tomorrow)}`,
+    );
+  } else {
+    lines.push("Рост за ожидание: +0 ₽ — услуга бесплатная.", "", "К оплате: 0 ₽ — оплата не требуется.");
   }
-  lines.push("", `Срок: ${svc.deadline}`);
+  lines.push("", q.notice, "", `Срок: ${svc.deadline}`);
   return lines.join("\n");
 }

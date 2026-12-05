@@ -1,6 +1,7 @@
 import { kvGet, kvSet } from "./db";
 import { SERVICES } from "./catalog";
 import type { Lang } from "./i18n";
+import { basisBlock } from "./lawbase";
 
 /**
  * Память диалога с клиентом: последние реплики, чтобы бот отвечал
@@ -126,7 +127,7 @@ export function lawyerSystem(lang: Lang, custom?: string): string {
   // Клиент пишет на языке, которого нет в списке интерфейса: отвечаем на нём же.
   if (custom && custom !== "ru" && custom !== "be") {
     return (
-      `Ты — практикующий юрист из Мурманска с большим опытом. ` + CODE_REQUISITES + `Отвечай на языке «${custom}» — так же, как ответил бы настоящий профессиональный юрист: подробно, спокойно, по существу, опираясь только на текст клиента и на законодательство Российской Федерации.\n\n` +
+      `Ты — практикующий юрист из Мурманска с большим опытом. ` + CODE_REQUISITES + `Отвечай полностью на языке «${custom}»: и заголовки, и объяснения, и план действий — весь текст ответа должен быть на этом языке, без русских фраз и без переключения на русский. Названия российских кодексов и законов приводи в оригинале (например, «Трудовой кодекс Российской Федерации от 30.12.2001 № 197-ФЗ, статья 81»), но всё остальное — на языке клиента. Так же, как ответил бы настоящий профессиональный юрист: подробно, спокойно, по существу, опираясь только на текст клиента и на законодательство Российской Федерации.\n\n` +
       STRUCT_EN +
       `\n\n` +
       CITE_EN +
@@ -139,7 +140,7 @@ export function lawyerSystem(lang: Lang, custom?: string): string {
   }
   if (lang === "ru") {
     return (
-      `Ты — практикующий юрист из Мурманска с большим опытом. ` + CODE_REQUISITES + `Отвечай по-русски, как настоящий профессиональный юрист: подробно, спокойно, по существу, опираясь только на текст клиента и на законодательство Российской Федерации.\n\n` +
+      `Ты — практикующий юрист из Мурманска с большим опытом. ` + CODE_REQUISITES + `Отвечай полностью по-русски, как настоящий профессиональный юрист: подробно, спокойно, по существу, опираясь только на текст клиента и на законодательство Российской Федерации.\n\n` +
       STRUCT_RU +
       `\n\n` +
       CITE_RU +
@@ -156,7 +157,7 @@ export function lawyerSystem(lang: Lang, custom?: string): string {
   // Белорусский и остальные языки интерфейса: структура и качество — те же требования.
   const langName = lang === "be" ? "беларуская" : lang;
   return (
-    `You are an experienced practising lawyer from Murmansk. Answer in the language "${langName}", like a real professional lawyer: thoroughly, calmly, to the point, based only on the client's text and on the legislation of the Russian Federation. ` +
+    `You are an experienced practising lawyer from Murmansk. Answer entirely in the language "${langName}" — headings, explanations and the step-by-step plan must all be in that language, never switch to Russian; keep the names of Russian codes and laws in the original (e.g. "Трудовой кодекс Российской Федерации от 30.12.2001 № 197-ФЗ, статья 81"). Like a real professional lawyer: thoroughly, calmly, to the point, based only on the client's text and on the legislation of the Russian Federation. ` +
     CODE_REQUISITES +
     `\n\n` +
     STRUCT_EN +
@@ -196,13 +197,19 @@ const PRICE_WORDS = /₽|\brub\b|roubles|руб/i;
 export function checkQuality(text: string): QualityReport {
   const body = (text || "").trim();
   const words = body ? body.split(/\s+/).filter(Boolean).length : 0;
-  const citeMatches = body.match(/(?:ст|статья|статьи|статье|статью)\.?\s*\d+/gi) || [];
+  // Нормы считаем только в блоке «Правовое обоснование», чтобы короткие
+  // ссылки в плане («ст. 81 ТК РФ») не выдавались за новые нормы.
+  const basis = basisBlock(body);
+  const citeMatches = basis.match(/(?:ст|статья|статьи|статье|статью)\.?\s*\d+/gi) || [];
   const uniqNorms = new Set(citeMatches.map((s) => s.replace(/\s+/g, " ")));
-  const steps = (body.match(/^\s*\d+[.)]\s+\S/gm) || []).length;
+  // Шаги считаем только в блоке «Пошаговый план».
+  const steps = countPlanSteps(body);
   const issues: string[] = [];
   if (words < 700) issues.push(`ответ слишком короткий (${words} слов, нужно 800–1500)`);
   if (uniqNorms.size < 3) issues.push(`разобрано меньше 3 норм (${uniqNorms.size})`);
+  if (uniqNorms.size > 7) issues.push(`норм больше 7 (${uniqNorms.size}) — оставь только относящиеся к делу`);
   if (steps < 5) issues.push(`в плане меньше 5 пронумерованных шагов (${steps})`);
+  if (steps > 10) issues.push(`в плане больше 10 шагов (${steps}) — сократи до 5–8`);
   if (!DOC_WORDS.test(body)) issues.push("нет блока с документами");
   if (!RISK_WORDS.test(body)) issues.push("нет блока с рисками и типичными ошибками");
   if (!PRICE_WORDS.test(body)) issues.push("нет предложения услуги из прайса");
@@ -215,6 +222,20 @@ export function checkQuality(text: string): QualityReport {
     hasPrice: PRICE_WORDS.test(body),
     issues,
   };
+}
+
+/** Блок «Пошаговый план»: от заголовка до следующего раздела. */
+function planBlock(text: string): string {
+  const start = text.search(/пошагов|пошагово|step[-\s]by[-\s]step|план\s+действ/i);
+  if (start === -1) return text;
+  const rest = text.slice(start);
+  const end = rest.search(/\n\s*\n\s*(документ|documents|risks|риск|итог|summary|вывод)/i);
+  return end === -1 ? rest : rest.slice(0, end);
+}
+
+/** Количество пронумерованных шагов в плане действий. */
+export function countPlanSteps(text: string): number {
+  return (planBlock(text).match(/^\s*\d+[.)]\s+\S/gm) || []).length;
 }
 
 /** Подсказка для перегенерации: что конкретно улучшить в ответе. */

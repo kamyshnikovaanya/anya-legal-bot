@@ -15,6 +15,10 @@
 import { Bot, InputFile } from "grammy";
 import { kvGet, kvSet } from "./db";
 import { sendPhotoFile } from "./upload";
+import { detectCategory, type Category } from "./catalog";
+import { splitPost } from "./posttext";
+import { generateThemedImage, rememberImageHash, tooSimilar } from "./visual";
+import { markImageUsed, pickImage } from "./pool";
 
 export const CHANNEL_ID = Number(process.env.CHANNEL_ID || process.env.LEGAL_CHANNEL_ID || "-1005618898021");
 
@@ -156,9 +160,33 @@ export function canPollToday(): boolean {
 
 /* ---------- публикация ---------- */
 
-async function photoPost(bot: Bot, caption: string): Promise<number> {
+/**
+ * Картинка поста: бот сам придумывает оригинальный фон под тему и ставит в кадр Анну.
+ * Одна и та же картинка в канале не повторяется — проверяем по отпечатку.
+ */
+async function uniqueImage(topic: string, cat: Category): Promise<string> {
+  // 1. Сгенерированный кадр: свой фон под тему + Анна.
+  const generated = await generateThemedImage(topic);
+  if (generated) {
+    markImageUsed(generated);
+    await rememberImageHash(generated);
+    return generated;
+  }
+  // 2. Генерация не вышла или кадр похож на недавний — берём свободный кадр из пула.
+  let candidate = pickImage(topic, cat);
+  if (await tooSimilar(candidate)) {
+    const alt = pickImage(topic, cat, [candidate]);
+    if (alt) candidate = alt;
+  }
+  markImageUsed(candidate);
+  await rememberImageHash(candidate);
+  return candidate;
+}
+
+async function photoPost(bot: Bot, caption: string, topic: string, cat: Category): Promise<number> {
   try {
-    return await sendPhotoFile(CHANNEL_ID, "/data/anna.jpg", caption.slice(0, 1024));
+    const image = await uniqueImage(topic, cat);
+    return await sendPhotoFile(CHANNEL_ID, image, caption.slice(0, 1024));
   } catch {
     const msg = await bot.api.sendMessage(CHANNEL_ID, caption);
     return msg.message_id;
@@ -166,8 +194,12 @@ async function photoPost(bot: Bot, caption: string): Promise<number> {
 }
 
 export async function publishPost(bot: Bot, text: string, title?: string): Promise<number> {
-  const caption = title ? `${text}` : text;
-  const id = await photoPost(bot, caption);
+  const topic = (text || title || "").replace(/\s+/g, " ").slice(0, 400);
+  const cat = detectCategory(topic) || "consult";
+  const { caption, rest } = splitPost(text || title || "");
+  const id = await photoPost(bot, caption, topic, cat);
+  // Продолжение поста — отдельным сообщением, без повтора текста под фото.
+  if (rest) await bot.api.sendMessage(CHANNEL_ID, rest);
   kvSet("channel:last_post_day", new Date().toISOString().slice(0, 10));
   return id;
 }

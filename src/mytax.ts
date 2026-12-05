@@ -363,6 +363,25 @@ export async function createReceipt(input: ReceiptInput): Promise<ReceiptResult>
   return { ok: true, uuid, printUrl: printUrl(uuid) };
 }
 
+/**
+ * Аннулировать чек (например, тестовый).
+ * POST /api/v1/cancel — тело {receiptUuid, comment}.
+ */
+export async function cancelReceipt(uuid: string, comment = "Техническая операция"): Promise<MyTaxResult<true>> {
+  const c = myTaxConfig();
+  if (!myTaxConfigured()) return { ok: false, error: "ФНС не настроена" };
+  const auth = await accessToken(c);
+  if (!auth.ok) return { ok: false, error: auth.error };
+  const iso = (ms: number) => new Date(ms).toISOString().replace(/\.\d+Z$/, "+00:00");
+  const res = await postJson(
+    "/api/v1/cancel",
+    { receiptUuid: uuid, comment, requestTime: iso(Date.now()) },
+    auth.data,
+  );
+  if (!res.ok) return { ok: false, error: res.error };
+  return { ok: true, data: true };
+}
+
 /** Проверить, что чек зарегистрирован (есть в списке доходов). */
 export async function receiptStatus(uuid: string): Promise<MyTaxResult<boolean>> {
   const c = myTaxConfig();
@@ -382,6 +401,51 @@ export async function receiptStatus(uuid: string): Promise<MyTaxResult<boolean>>
     const items = json.content || json.items || [];
     const found = items.some((i) => (i.approvedReceiptUuid || i.uuid) === uuid);
     return { ok: true, data: found };
+  } catch (e) {
+    return { ok: false, error: `ФНС недоступна: ${String(e)}` };
+  }
+}
+
+/**
+ * Список зарегистрированных доходов (чеков) из «Мой налог».
+ * Используется как источник сведений о поступивших оплатах: если у Анны
+ * включено автоформирование чеков по карте, каждый входящий перевод
+ * появляется здесь, и бот сам находит заказ по сумме с копейками.
+ */
+export type IncomeRow = {
+  uuid: string;
+  /** Сумма в рублях. */
+  amount: number;
+  /** Время операции (мс). */
+  ts: number;
+  /** Отменён ли чек. */
+  cancelled: boolean;
+};
+
+export async function listIncomes(limit = 100): Promise<MyTaxResult<IncomeRow[]>> {
+  const c = myTaxConfig();
+  if (!myTaxConfigured()) return { ok: false, error: "ФНС не настроена" };
+  const auth = await accessToken(c);
+  if (!auth.ok) return { ok: false, error: auth.error };
+  try {
+    const res = await fetch(`${apiBase()}/api/v1/incomes?limit=${limit}&offset=0`, {
+      headers: { Authorization: `Bearer ${auth.data}`, accept: "application/json" },
+      signal: AbortSignal.timeout(30_000),
+    });
+    if (!res.ok) return { ok: false, error: `ФНС ${res.status}` };
+    const json = (await res.json()) as any;
+    const items: any[] = json.content || json.items || [];
+    const rows: IncomeRow[] = [];
+    for (const it of items) {
+      const uuid = String(it.approvedReceiptUuid || it.uuid || "");
+      if (!uuid) continue;
+      const amount = Number(it.totalAmount ?? it.amount ?? 0);
+      const when = Date.parse(String(it.operationTime || it.requestTime || "")) || 0;
+      const cancelled = String(it.canceledStatus || it.status || "").toUpperCase().includes("CANCEL");
+      if (!Number.isFinite(amount) || amount <= 0) continue;
+      rows.push({ uuid, amount: Math.round(amount * 100) / 100, ts: when, cancelled });
+    }
+    return { ok: true, data: rows };
   } catch (e) {
     return { ok: false, error: `ФНС недоступна: ${String(e)}` };
   }

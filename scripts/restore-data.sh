@@ -122,6 +122,13 @@ if [ "$clone_rc" -eq 0 ]; then
       fi
       rm -f "$tmp"
 
+      # Зашифрованный refresh-токен ФНС (если был в снимке) — кладём в DATA_DIR.
+      if [ -f "$work/fns_refresh_token.enc" ]; then
+        cp -f "$work/fns_refresh_token.enc" "$DATA_DIR/fns_refresh_token.enc"
+        chmod 600 "$DATA_DIR/fns_refresh_token.enc" 2>/dev/null || true
+        log "refresh-токен ФНС восстановлен из снимка"
+      fi
+
       # Ищем файл базы в распакованном дереве (может лежать во вложенном каталоге).
       found="$(find "$work" -maxdepth 3 -type f \( -name 'legal-bot.sqlite' -o -name '*.sqlite' \) 2>/dev/null | head -1)"
       if [ -n "$found" ]; then

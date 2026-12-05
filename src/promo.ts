@@ -18,8 +18,8 @@ import { generate, generateFast, generateQuick } from "./llm";
 import { sendPhotoFile } from "./upload";
 import { splitPost, sanitizePost } from "./posttext";
 import { AREA_CATEGORIES, CHANNEL_ID, BOT_USERNAME } from "./areas";
+import { generateThemedImage, rememberImageHash, tooSimilar } from "./visual";
 import { pickImage, markImageUsed, poolFiles } from "./pool";
-import { generateThemedImage } from "./visual";
 
 const money = (n: number) => n.toLocaleString("ru-RU") + " ₽";
 
@@ -207,6 +207,11 @@ export async function publishPromoPost(bot: Bot, idea: PostIdea): Promise<{ id: 
   let image = idea.image;
   const generated = await generateThemedImage(topic);
   if (generated) image = generated;
+  else if (await tooSimilar(image)) {
+    // Кадр из пула похож на недавний — берём другой свободный, чтобы картинки в канале не повторялись.
+    const alt = pickImage(topic, idea.cat, [image]);
+    if (alt && alt !== image) image = alt;
+  }
   let id: number;
   try {
     const { caption, rest } = splitPost(text);
@@ -219,6 +224,7 @@ export async function publishPromoPost(bot: Bot, idea: PostIdea): Promise<{ id: 
   }
   rememberChannelText(text);
   markImageUsed(image);
+  await rememberImageHash(image);
   pushTo(USED_POSTS, topic);
   kvSet("channel:last_post_day", new Date().toISOString().slice(0, 10));
   return { id, cat: idea.cat, topic };
@@ -303,8 +309,31 @@ export function proposePollIdea(): PollIdea {
  * Новый вопрос для опроса, которого ещё не было. Если каталог исчерпан,
  * придумываем вопрос с помощью модели — тоже со сверкой по истории.
  */
-export async function proposePollIdeaFresh(): Promise<PollIdea> {
+export async function proposePollIdeaFresh(topic = ""): Promise<PollIdea> {
   const asked = new Set(listOf(POLL_KEY).map((q) => q.toLowerCase()));
+  // Анна задала тему — спрашиваем модель именно про неё.
+  if (topic.trim()) {
+    const res0 = await generateQuick(
+      `Придумай ОДИН вопрос для опроса в юридическом Telegram-канале практикующего юриста строго на тему: «${topic.trim()}».
+Вопрос на русском, короткий (до 90 символов), про реальную проблему клиента, без обещаний результата.
+Уже были вопросы: ${Array.from(asked).slice(-40).join("; ") || "(пусто)"}.
+Ответ строго в формате:
+Q: <вопрос>
+A: <вариант 1>
+B: <вариант 2>
+C: <вариант 3>
+D: <вариант 4>`,
+      "Придумай вопрос.",
+      25_000,
+    );
+    const t0 = res0?.text || "";
+    const q0 = t0.match(/Q:\s*(.+)/)?.[1]?.trim() || "";
+    const o0 = Array.from(t0.matchAll(/[ABCD]:\s*(.+)/g)).map((m) => m[1].trim()).filter(Boolean);
+    if (q0 && o0.length >= 2) {
+      pushTo(PROPOSED_POLLS, q0, 12);
+      return { q: q0, opts: o0.slice(0, 4) };
+    }
+  }
   const rejected = new Set(listOf(REJECTED_POLLS).map((q) => q.toLowerCase()));
   const seen = seenBlob();
   const recent = new Set(listOf(PROPOSED_POLLS).map((q) => q.toLowerCase()));

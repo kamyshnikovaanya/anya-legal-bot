@@ -75,9 +75,13 @@ export function findPaymentForOrder(
   for (let k = days; k >= 0; k--) {
     acceptable.push(Math.round((base + k * step + kop / 100) * 100) / 100);
   }
+  // Выписка без времени операции датируется полуднем: платёж, пришедший в тот же день
+  // позже заказа, иначе не находился. Поэтому берём строки с начала дня заказа.
+  const dayStart = new Date(sinceTs);
+  dayStart.setHours(0, 0, 0, 0);
   const rows = db
     .query("SELECT * FROM statement WHERE matched=0 AND ts>=? ORDER BY ts DESC LIMIT 300")
-    .all(sinceTs) as StmtRow[];
+    .all(dayStart.getTime()) as StmtRow[];
   const cents = (n: number) => Math.round(n * 100);
   // Сначала — точное совпадение до копейки: так платёж не перехватит другой заказ.
   for (const a of acceptable) {

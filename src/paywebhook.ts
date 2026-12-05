@@ -213,9 +213,21 @@ export function verifyYoomoney(p: Record<string, string>): VerifyResult {
   const keys = Object.keys(p)
     .filter((k) => k !== "sign" && k !== "Sign" && k !== "sha1_hash")
     .sort();
-  const data = keys.map((k) => `${enc(k)}=${enc(p[k])}`).join("&");
-  const calc = hmacSha256Hex(secret, data);
-  if (!safeEqualHex(calc, sign)) return { ok: false, error: "bad_signature" };
+  // ЮMoney считает HMAC-SHA256 по URL-строке параметров. Встречаются две записи:
+  // с закодированными ключами и только значениями — принимаем обе.
+  const variants = [
+    keys.map((k) => `${enc(k)}=${enc(p[k])}`).join("&"),
+    keys.map((k) => `${k}=${enc(p[k])}`).join("&"),
+    keys.map((k) => `${k}=${p[k]}`).join("&"),
+  ];
+  if (!variants.some((d) => safeEqualHex(hmacSha256Hex(secret, d), sign))) {
+    return { ok: false, error: "bad_signature" };
+  }
+  // Тип уведомления: подтверждаем только входящие переводы.
+  const ntype = String(p.notification_type || "").toLowerCase();
+  if (ntype && ntype !== "p2p-incoming" && ntype !== "card-incoming") {
+    return { ok: false, error: "event_ignored" };
+  }
   const amount = num(p.amount);
   if (amount === undefined) return { ok: false, error: "no_amount" };
   const label = String(p.label || "");

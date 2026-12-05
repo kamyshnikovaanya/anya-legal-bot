@@ -8,17 +8,33 @@ export function hasGroq(): boolean {
   return Boolean(process.env.GROQ_API_KEY);
 }
 
+// Очередь к провайдеру: запросы идут по одному с минимальной паузой,
+// иначе Groq отвечает 429 по лимиту токенов в минуту.
+let chain: Promise<unknown> = Promise.resolve();
+let lastCallAt = 0;
+const MIN_GAP_MS = 2500;
+function queue<T>(fn: () => Promise<T>): Promise<T> {
+  const next = chain.then(async () => {
+    const wait = MIN_GAP_MS - (Date.now() - lastCallAt);
+    if (wait > 0) await new Promise((r) => setTimeout(r, wait));
+    lastCallAt = Date.now();
+    return fn();
+  });
+  chain = next.catch(() => undefined);
+  return next;
+}
+
 async function fetchWithRetry(url: string, init: RequestInit, attempts = 4, timeoutMs = 60_000): Promise<Response> {
   let lastErr: unknown = null;
   for (let i = 0; i < attempts; i++) {
     try {
-      const res = await fetch(url, { ...init, signal: AbortSignal.timeout(timeoutMs) });
+      const res = await queue(() => fetch(url, { ...init, signal: AbortSignal.timeout(timeoutMs) }));
       if (res.ok) return res;
       if (res.status < 500 && res.status !== 429) return res;
       lastErr = new Error(`http ${res.status}`);
       if (res.status === 429) {
         // лимит токенов в минуту: ждём дольше
-        if (i < attempts - 1) await new Promise((r) => setTimeout(r, 12000 * (i + 1)));
+        if (i < attempts - 1) await new Promise((r) => setTimeout(r, 8000 * (i + 1)));
         continue;
       }
     } catch (e) {
@@ -51,7 +67,7 @@ export async function generate(system: string, user: string): Promise<LlmResult>
             max_tokens: 2200,
             reasoning_effort: "low",
           }),
-        });
+        }, 2, 45_000);
         if (r.ok) {
           const j = (await r.json()) as any;
           const text = j?.choices?.[0]?.message?.content;
@@ -101,6 +117,47 @@ export async function generate(system: string, user: string): Promise<LlmResult>
     }
   }
   throw lastErr instanceof Error ? lastErr : new Error("generation failed");
+}
+
+
+/**
+ * Запасной бесплатный провайдер (Pollinations) — включается, когда Groq
+ * упёрся в лимит запросов. Используется как страховка, чтобы клиент
+ * всегда получал разбор, а не заглушку.
+ */
+export async function generateFallback(system: string, user: string, budgetMs = 60_000): Promise<LlmResult | null> {
+  const models = ["openai-fast", "openai", "mistral"];
+  let lastErr: unknown = null;
+  for (const model of models) {
+    try {
+      const r = await fetchWithRetry(
+        POLLINATIONS_URL,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ model, messages: [{ role: "system", content: system }, { role: "user", content: user }], seed: 42, private: true }),
+        },
+        1,
+        Math.max(10_000, Math.min(budgetMs, 45_000)),
+      );
+      const raw = await r.text();
+      let text = "";
+      try {
+        const j = JSON.parse(raw) as any;
+        text = typeof j === "string" ? j : j?.choices?.[0]?.message?.content;
+      } catch {
+        text = raw.slice(0, 4000);
+      }
+      const clean = String(text || "").trim();
+      if (clean && !/Free limit reached|get unlimited replies|enter\.pollinations/i.test(clean)) {
+        return { text: clean, provider: `pollinations:${model}` };
+      }
+    } catch (e) {
+      lastErr = e;
+    }
+  }
+  console.error("[llm] fallback failed", String(lastErr));
+  return null;
 }
 
 /**
@@ -161,8 +218,11 @@ export async function generateQuick(system: string, user: string, budgetMs = 25_
   const guard = new Promise<null>((resolve) => {
     timer = setTimeout(() => resolve(null), budgetMs);
   });
+  // Проигравший в гонке промис не должен падать «в пустоту»: AbortSignal.timeout
+  // роняет процесс необработанным отказом. Поэтому глушим его здесь же.
+  const work = generate(system, user).catch(() => null);
   try {
-    return await Promise.race([generate(system, user), guard]);
+    return await Promise.race([work, guard]);
   } catch {
     return null;
   } finally {
