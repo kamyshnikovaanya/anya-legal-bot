@@ -54,6 +54,9 @@ const fakeFetch = async (url: any, init: any) => {
         all = [];
       }
     }
+    // Имитируем long polling: держим соединение ~1.5 с, иначе бот
+    // «крутит» getUpdates без пауз и не отвечает на HTTP-запросы.
+    await new Promise((r) => setTimeout(r, 1500));
     return fakeResponse({ ok: true, result: all.filter((x) => x.update_id >= off) });
   }
   if (u.includes("/sendMessage")) {

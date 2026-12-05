@@ -24,12 +24,12 @@ const MIN_GAP_MS = 2500;
  * сами и ждём освобождения окна, вместо того чтобы получать отказ.
  */
 const TOKEN_WINDOW_MS = 60_000;
-const TOKEN_LIMIT = 6500; // с запасом от 8000
+const TOKEN_LIMIT = 5200; // с запасом от 8000 (prompt + completion)
 let tokenLog: { at: number; tokens: number }[] = [];
 
-/** Грубая оценка токенов: для русского текста ~2.5 символа на токен. */
+/** Грубая оценка токенов: для русского текста ~2 символа на токен. */
 function estimateTokens(text: string): number {
-  return Math.ceil(text.length / 2.5);
+  return Math.ceil(text.length / 2);
 }
 
 function tokenSpend(): number {
@@ -79,8 +79,8 @@ async function fetchWithRetry(
       if (res.status < 500 && res.status !== 429) return res;
       lastErr = new Error(`http ${res.status}`);
       if (res.status === 429) {
-        // лимит токенов в минуту: ждём дольше
-        if (i < attempts - 1) await new Promise((r) => setTimeout(r, 8000 * (i + 1)));
+        // лимит токенов в минуту: ждём дольше и пробуем снова
+        if (i < attempts - 1) await new Promise((r) => setTimeout(r, 20_000 * (i + 1)));
         continue;
       }
     } catch (e) {
@@ -118,11 +118,13 @@ export async function generate(system: string, user: string, maxTokens = 2200): 
             max_tokens: maxTokens,
             reasoning_effort: "low",
           }),
-        }, 3, 45_000, est);
+        }, 6, 45_000, est);
         if (r.ok) {
           const j = (await r.json()) as any;
           const text = j?.choices?.[0]?.message?.content;
-          tokenLog.push({ at: Date.now(), tokens: est });
+          // Учитываем реальный расход, а не оценку: иначе окно считается неверно.
+          const used = Number(j?.usage?.total_tokens || 0);
+          tokenLog.push({ at: Date.now(), tokens: used > 0 ? used : est });
           if (text) return { text: String(text).trim(), provider: `groq:${model}` };
         } else if (r.status === 429) {
           console.error(`[llm] Groq ${model}: лимит токенов в минуту, пробуем следующую модель`);
