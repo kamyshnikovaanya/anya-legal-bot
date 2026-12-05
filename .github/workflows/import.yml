@@ -41,7 +41,11 @@ jobs:
           set -euo pipefail
           git config user.name "Anna Kamyshnikova"
           git config user.email "kamyshnikova.annie@yandex.ru"
-          git add -A src package.json bun.lock tsconfig.json
+          # Коммитим всё, что приехало из бандла (src, манифесты, scripts),
+          # кроме воркфлоунов: GITHUB_TOKEN не умеет менять .github/workflows/*.
+          # Важно: коммитим ВСЁ, иначе в рабочем дереве остаются изменения,
+          # и git pull --rebase падает с "You have unstaged changes".
+          git add -A -- . ':!.github/workflows'
           if git diff --cached --quiet; then
             echo "исходники уже в репозитории"
           else
