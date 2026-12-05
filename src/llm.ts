@@ -79,6 +79,18 @@ async function fetchWithRetry(
       if (res.status < 500 && res.status !== 429) return res;
       lastErr = new Error(`http ${res.status}`);
       if (res.status === 429) {
+        let body = "";
+        try {
+          body = await res.clone().text();
+        } catch {
+          /* тело недоступно */
+        }
+        // Суточный лимит (TPD) общий для всех моделей организации: повторы
+        // только тратят время — сразу уходим на запасной ответ по базе.
+        if (/tokens per day|\bTPD\b/i.test(body)) {
+          lastErr = new Error("http 429 (суточный лимит токенов Groq исчерпан)");
+          throw lastErr;
+        }
         // лимит токенов в минуту: ждём дольше и пробуем снова
         if (i < attempts - 1) await new Promise((r) => setTimeout(r, 20_000 * (i + 1)));
         continue;
@@ -104,7 +116,12 @@ export async function generate(system: string, user: string, maxTokens = 2200): 
     );
     for (const model of models) {
       try {
-        const est = estimateTokens(system) + estimateTokens(user) + maxTokens;
+        // Лимит Groq — 8000 токенов в минуту на организацию (prompt + completion).
+        // Если промпт уже большой, урезаем ответ, чтобы запрос целиком влез
+        // в окно: иначе Groq отвечает 429 и клиент получает короткий ответ.
+        const promptTokens = estimateTokens(system) + estimateTokens(user);
+        const effMax = Math.max(1000, Math.min(maxTokens, 7800 - promptTokens));
+        const est = promptTokens + effMax;
         const r = await fetchWithRetry(GROQ_URL, {
           method: "POST",
           headers: { "Content-Type": "application/json", Authorization: `Bearer ${groq}` },
@@ -115,10 +132,10 @@ export async function generate(system: string, user: string, maxTokens = 2200): 
               { role: "user", content: user },
             ],
             temperature: 0.4,
-            max_tokens: maxTokens,
+            max_tokens: effMax,
             reasoning_effort: "low",
           }),
-        }, 6, 45_000, est);
+        }, process.env.GROQ_NO_RETRY ? 1 : 6, 45_000, est);
         if (r.ok) {
           const j = (await r.json()) as any;
           const text = j?.choices?.[0]?.message?.content;

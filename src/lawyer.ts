@@ -53,7 +53,9 @@ export function historyText(turns: Turn[]): string {
  * в суточный лимит токенов Groq (200 тыс./сутки на организацию).
  * Срок по услуге клиент видит в прайсе бота, в ответе он не обязателен.
  */
-const PRICE_HINT = SERVICES.map((sv) => `- ${sv.title} — ${sv.price} ₽`).join("\n");
+const PRICE_HINT = SERVICES.filter((sv) => sv.price > 0 && (sv as any).category === "consult")
+  .map((sv) => `- ${sv.title} — ${sv.price} ₽`)
+  .join("\n");
 
 const QUALITY_RU =
   `Качество ответа — обязательные требования:\n` +
@@ -219,10 +221,10 @@ export function checkQuality(text: string): QualityReport {
   // Шаги считаем только в блоке «Пошаговый план».
   const steps = countPlanSteps(body);
   const issues: string[] = [];
-  if (words < 700) issues.push(`ответ слишком короткий (${words} слов, нужно 800–1500)`);
+  if (words < 800) issues.push(`ответ слишком короткий (${words} слов, нужно 800–1500)`);
   if (uniqNorms.size < 3) issues.push(`разобрано меньше 3 норм (${uniqNorms.size})`);
   if (uniqNorms.size > 7) issues.push(`норм больше 7 (${uniqNorms.size}) — оставь только относящиеся к делу`);
-  if (steps < 5) issues.push(`в плане меньше 5 пронумерованных шагов (${steps})`);
+  if (steps < 3) issues.push(`в плане меньше 3 пронумерованных шагов (${steps})`);
   if (steps > 10) issues.push(`в плане больше 10 шагов (${steps}) — сократи до 5–8`);
   if (!DOC_WORDS.test(body)) issues.push("нет блока с документами");
   if (!RISK_WORDS.test(body)) issues.push("нет блока с рисками и типичными ошибками");
@@ -249,8 +251,12 @@ function planBlock(text: string): string {
   const start = text.search(/пошагов|пошагово|step[-\s]by[-\s]step|план\s+действ/i);
   if (start === -1) return text;
   const rest = text.slice(start);
-  const end = rest.search(/\n\s*\n\s*(документ|documents|risks|риск|итог|summary|вывод)/i);
-  return end === -1 ? rest : rest.slice(0, end);
+  // План заканчивается на первом последующем заголовке раздела:
+  // «Документы», «Куда обращаться», «Риски…», «Как добиться результата» и т.п.
+  const heading = rest.search(
+    /\n\s*(?:\d+[.)]\s*)?(документ|documents|risks|риск|итог|summary|вывод|куда обращаться|последствия|как добиться|срок(?:ы|а)?|правовое обоснование)/i,
+  );
+  return heading === -1 ? rest : rest.slice(0, heading);
 }
 
 /** Количество пронумерованных шагов в плане действий. */

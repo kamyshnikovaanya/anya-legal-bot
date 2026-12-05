@@ -26,7 +26,7 @@ import {
   detectIndustry,
 } from "../src/lawbase";
 import { sanitizePost } from "../src/posttext";
-import { fillMissingBlocks } from "../src/degrade";
+import { fillMissingBlocks, degradedLegalAnswer } from "../src/degrade";
 
 /** Добираем недостающие блоки по нормам из базы — ровно как в боте. */
 function fillBlocks(ans: string, topic: string): string {
@@ -127,6 +127,14 @@ async function answer(q: string) {
     } catch {}
   }
   lastModelText = ans;
+  // Как в боте: если модель не ответила (лимит/сбой) — разбор по нормам из базы.
+  if (!ans || ans.length < 40) {
+    ans = degradedLegalAnswer({
+      topic: q,
+      source: "вашему обращению",
+      note: "Подробную правовую оценку соберу, когда уточните детали: какие документы есть, что именно сделала другая сторона и какой результат вам нужен.",
+    });
+  }
   // Недостающие обязательные блоки добираем по нормам из базы (как в боте).
   ans = fillBlocks(ans, q);
   ans = attachSources(ans);
@@ -140,7 +148,9 @@ async function answer(q: string) {
 }
 
 const rows: any[] = [];
+const only = (process.argv[2] || "").split(",").map((x) => x.trim()).filter(Boolean);
 for (const [area, q, want] of QUESTIONS) {
+  if (only.length && !only.includes(area)) continue;
   let ans = "";
   let err = "";
   try {
@@ -153,8 +163,10 @@ for (const [area, q, want] of QUESTIONS) {
   const cons = ans.includes("consultant.ru/search/");
   const q2 = checkQuality(ans);
   const qm = checkQuality(lastModelText);
-  const latin = (ans.match(/[A-Za-z]/g) || []).length;
-  const cyr = (ans.match(/[а-яёА-ЯЁ]/g) || []).length;
+  // латиница без ссылок: в ответе не должно быть английских рассуждений
+  const ansNoUrls = ans.replace(/https?:\/\/\S+/g, "");
+  const latin = (ansNoUrls.match(/[A-Za-z]/g) || []).length;
+  const cyr = (ansNoUrls.match(/[а-яёА-ЯЁ]/g) || []).length;
   const hasCoT = /(^|\n)\s*(we need|let me|i need to|think|reasoning)/i.test(ans);
   const ind = detectIndustry(q);
   const normCount = q2.norms;
@@ -187,6 +199,8 @@ for (const [area, q, want] of QUESTIONS) {
     issues: q2.issues,
     err,
   });
+  // Пауза между вопросами: лимит Groq — 8000 токенов в минуту.
+  await new Promise((r) => setTimeout(r, 70_000));
   const r = rows[rows.length - 1];
   console.log(
     `${area}: отрасль=${r.industry} отраслевыеНормы=${r.industryOk} выдуманных=${r.invented} pravo=${pravo} cons=${cons} норм=${normCount} документы=${r.docs} обращения=${r.where} последствия=${r.conseq} результат=${r.result} риски=${r.risks} цена=${r.price} слов=${r.words} ${err}`,
