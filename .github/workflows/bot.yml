@@ -38,7 +38,8 @@ jobs:
       STANDBY_MODE: ${{ secrets.LIVE_MODE == '1' && '0' || '1' }}
       SKIP_DELETE_WEBHOOK: ${{ secrets.LIVE_MODE == '1' && '0' || '1' }}
       # В резерве (LIVE_MODE=0) polling не запускаем, чтобы не мешать живому боту на Spru.
-      BOT_POLLING: ${{ secrets.LIVE_MODE == '1' && '1' || '0' }}
+      # src/index.ts включает long polling именно по LONG_POLLING=1 (grammy сам снимает вебхук).
+      LONG_POLLING: ${{ secrets.LIVE_MODE == '1' && '1' || '0' }}
       DATA_ENC_KEY: ${{ secrets.DATA_ENC_KEY }}
       LIVE_MODE: ${{ secrets.LIVE_MODE || '0' }}
     steps:
@@ -123,6 +124,16 @@ jobs:
           FNS_ENC_KEY: ${{ secrets.FNS_ENC_KEY }}
           CHANNEL_ID: ${{ secrets.CHANNEL_ID }}
           BOT_USERNAME: ${{ secrets.BOT_USERNAME }}
+          FNS_REFRESH_TOKEN: ${{ secrets.FNS_REFRESH_TOKEN }}
+          PAY_NOTIFY_SECRET: ${{ secrets.PAY_NOTIFY_SECRET }}
+          YOOMONEY_NOTIFY_SECRET: ${{ secrets.YOOMONEY_NOTIFY_SECRET }}
+          YOOMONEY_SBP_PHONE: ${{ secrets.YOOMONEY_SBP_PHONE }}
+          YOOMONEY_RECEIVER_SB_ACCOUNT: ${{ secrets.YOOMONEY_RECEIVER_SB_ACCOUNT }}
+          GUARD_INTERVAL_MIN: ${{ secrets.GUARD_INTERVAL_MIN }}
+          GUARD_ALERT_CHAT_ID: ${{ secrets.GUARD_ALERT_CHAT_ID }}
+          CARTOON_AUTO_PUBLISH: ${{ secrets.CARTOON_AUTO_PUBLISH }}
+          # Пусто = чеки ФНС выбиваются как обычно. На время проверок ставим "1".
+          FISCAL_DISABLED: ${{ secrets.FISCAL_DISABLED }}
           GH_PAT: ${{ secrets.GH_PAT }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

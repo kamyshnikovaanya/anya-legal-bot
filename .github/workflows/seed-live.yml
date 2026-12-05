@@ -1,0 +1,77 @@
+name: seed-live
+
+# Обновляет снимок данных в ветке bot-data свежим зашифрованным бандлом с ASSETS_URL.
+# В отличие от seed-data.yml не пересоздаёт ветку, а делает обычный fast-forward-коммит
+# поверх существующей истории (force-push запрещён).
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  seed:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      DATA_BRANCH: ${{ secrets.DATA_BRANCH || 'bot-data' }}
+      DATA_ENC_KEY: ${{ secrets.DATA_ENC_KEY }}
+      ASSETS_URL: https://anya-legal-bot-assets.spru.site
+      GIT_AUTHOR_NAME: Anna Kamyshnikova
+      GIT_AUTHOR_EMAIL: kamyshnikova.annie@yandex.ru
+      GIT_COMMITTER_NAME: Anna Kamyshnikova
+      GIT_COMMITTER_EMAIL: kamyshnikova.annie@yandex.ru
+    steps:
+      - name: Скачать зашифрованный снимок
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/seed"
+          curl -fsSL "$ASSETS_URL/seed-bundle.json" -o "$RUNNER_TEMP/seed/seed.json"
+          python3 - "$RUNNER_TEMP/seed/seed.json" "$RUNNER_TEMP/seed/snapshot.enc" <<'PY'
+          import base64, json, sys
+          j = json.load(open(sys.argv[1]))
+          b64 = j.get("snapshot_b64") or j.get("enc_b64") or j.get("data")
+          if not b64:
+              raise SystemExit("в бандле нет поля со снимком")
+          open(sys.argv[2], "wb").write(base64.b64decode(b64))
+          print("снимок получен")
+          PY
+          ls -l "$RUNNER_TEMP/seed/snapshot.enc"
+
+      - name: Проверить снимок (расшифровать и посчитать записи)
+        run: |
+          set -euo pipefail
+          openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 \
+            -in "$RUNNER_TEMP/seed/snapshot.enc" -out "$RUNNER_TEMP/seed/snapshot.tgz" \
+            -pass env:DATA_ENC_KEY
+          mkdir -p "$RUNNER_TEMP/seed/x"
+          tar xzf "$RUNNER_TEMP/seed/snapshot.tgz" -C "$RUNNER_TEMP/seed/x"
+          ls -l "$RUNNER_TEMP/seed/x"
+          python3 - "$RUNNER_TEMP/seed/x/legal-bot.sqlite" <<'PY'
+          import sqlite3, sys
+          c = sqlite3.connect(sys.argv[1])
+          for t in ("orders", "kv", "messages"):
+              try:
+                  print(t, list(c.execute(f"select count(*) from {t}"))[0][0])
+              except Exception as e:
+                  print(t, "err", e)
+          PY
+
+      - name: Обновить ветку bot-data (fast-forward)
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          rm -rf "$RUNNER_TEMP/botdata"
+          git clone -q --branch "$DATA_BRANCH" --single-branch \
+            "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" \
+            "$RUNNER_TEMP/botdata"
+          cd "$RUNNER_TEMP/botdata"
+          git config user.name "$GIT_AUTHOR_NAME"
+          git config user.email "$GIT_AUTHOR_EMAIL"
+          mkdir -p data
+          cp "$RUNNER_TEMP/seed/snapshot.enc" data/snapshot.enc
+          git add data/snapshot.enc
+          git commit -q -m "Снимок данных бота (перенос на GitHub Actions)"
+          git push origin "refs/heads/$DATA_BRANCH:refs/heads/$DATA_BRANCH"
+          git log --oneline -3
