@@ -65,9 +65,25 @@ const fakeFetch = async (url: any, init: any) => {
     return fakeResponse({ ok: true, result: { message_id: Date.now(), text } });
   }
   if (u.includes("/sendPhoto")) {
+    // Multipart: chat_id и caption лежат в FormData, а не в JSON.
+    let chatId: any = parsed?.chat_id;
+    let caption: string = String(parsed?.caption || "");
+    const body: any = init?.body;
+    try {
+      if (body && typeof body.get === "function") {
+        chatId = body.get("chat_id") ?? chatId;
+        caption = String(body.get("caption") ?? caption);
+      } else if (typeof body === "string" && body.includes("chat_id")) {
+        const m = body.match(/name="chat_id"\r\n\r\n([^\r]+)/);
+        if (m) chatId = m[1];
+      }
+    } catch {}
+    if (process.env.STAND_DEBUG) {
+      console.error("[stand] sendPhoto body:", typeof body, body && body.constructor && body.constructor.name, "get:", typeof body?.get);
+    }
     appendFileSync(
       LOG_FILE,
-      JSON.stringify({ kind: "photo", chat: parsed?.chat_id, len: String(parsed?.caption || "").length }) + "\n",
+      JSON.stringify({ kind: "photo", chat: Number(chatId) || chatId, len: caption.length, text: caption }) + "\n",
     );
     return fakeResponse({ ok: true, result: { message_id: Date.now() } });
   }

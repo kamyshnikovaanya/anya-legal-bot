@@ -272,7 +272,9 @@ export function degradedBlocks(opts: DegradeOpts): {
  * Тексты берутся из проверенной базы норм — без выдуманных реквизитов.
  */
 export function fillMissingBlocks(answer: string, topic: string, isPresent: (a: string) => Record<string, boolean>): string {
-  if (!answer || answer.length < 40) return answer;
+  // Пустой ответ трогать нельзя, а короткий — тем более: обязательные блоки
+  // должны дойти до клиента в любом случае.
+  if (!answer || !answer.trim()) return answer;
   const q = isPresent(answer);
   const b = degradedBlocks({ topic });
   const add: string[] = [];

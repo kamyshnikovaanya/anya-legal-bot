@@ -1500,6 +1500,8 @@ async function handleText(chatId: number, userId: number, username: string, text
     return;
   }
   if (low === "/about" || low === "обо мне" || low === "о себе" || low.includes("обо мне")) {
+    // Селфи Анны (как в команде /about) + биография.
+    await sendSelfie(chatId, lang);
     await sendLong(chatId, await localized(bio(lang), lang));
     await sendMenu(chatId);
     return;
