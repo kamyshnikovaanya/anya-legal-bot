@@ -13,10 +13,50 @@ export function hasGroq(): boolean {
 let chain: Promise<unknown> = Promise.resolve();
 let lastCallAt = 0;
 const MIN_GAP_MS = 2500;
-function queue<T>(fn: () => Promise<T>): Promise<T> {
+
+/**
+ * Учёт токенов в скользящем окне в минуту.
+ *
+ * У Groq лимит — 8000 токенов в минуту на организацию (prompt + completion).
+ * Юридический ответ — это ~4000 токенов промпта плюс несколько тысяч ответа,
+ * поэтому два таких запроса подряд не помещаются в окно: Groq отвечает 429,
+ * и код молча уходил на слабый запасной провайдер. Здесь мы считаем расход
+ * сами и ждём освобождения окна, вместо того чтобы получать отказ.
+ */
+const TOKEN_WINDOW_MS = 60_000;
+const TOKEN_LIMIT = 6500; // с запасом от 8000
+let tokenLog: { at: number; tokens: number }[] = [];
+
+/** Грубая оценка токенов: для русского текста ~2.5 символа на токен. */
+function estimateTokens(text: string): number {
+  return Math.ceil(text.length / 2.5);
+}
+
+function tokenSpend(): number {
+  const now = Date.now();
+  tokenLog = tokenLog.filter((t) => now - t.at < TOKEN_WINDOW_MS);
+  return tokenLog.reduce((s, t) => s + t.tokens, 0);
+}
+
+/** Ждёт, пока в окне освободится место под запрос. */
+async function waitForTokenWindow(estimate: number): Promise<void> {
+  const now = Date.now();
+  const spent = tokenSpend();
+  // Запрос, который больше самого окна, в пустом окне всё равно пройдёт —
+  // ждать тут нечего.
+  if (spent === 0) return;
+  if (spent + estimate <= TOKEN_LIMIT) return;
+  const oldest = tokenLog.length ? Math.min(...tokenLog.map((t) => t.at)) : now;
+  const waitMs = Math.max(1500, oldest + TOKEN_WINDOW_MS - now + 500);
+  console.error(`[llm] окно токенов занято (${spent}/${TOKEN_LIMIT}), ждём ${Math.round(waitMs / 1000)} с`);
+  await new Promise((r) => setTimeout(r, waitMs));
+}
+
+function queue<T>(fn: () => Promise<T>, estimate = 0): Promise<T> {
   const next = chain.then(async () => {
     const wait = MIN_GAP_MS - (Date.now() - lastCallAt);
     if (wait > 0) await new Promise((r) => setTimeout(r, wait));
+    await waitForTokenWindow(estimate);
     lastCallAt = Date.now();
     return fn();
   });
@@ -24,11 +64,17 @@ function queue<T>(fn: () => Promise<T>): Promise<T> {
   return next;
 }
 
-async function fetchWithRetry(url: string, init: RequestInit, attempts = 4, timeoutMs = 60_000): Promise<Response> {
+async function fetchWithRetry(
+  url: string,
+  init: RequestInit,
+  attempts = 4,
+  timeoutMs = 60_000,
+  estimate = 0,
+): Promise<Response> {
   let lastErr: unknown = null;
   for (let i = 0; i < attempts; i++) {
     try {
-      const res = await queue(() => fetch(url, { ...init, signal: AbortSignal.timeout(timeoutMs) }));
+      const res = await queue(() => fetch(url, { ...init, signal: AbortSignal.timeout(timeoutMs) }), estimate);
       if (res.ok) return res;
       if (res.status < 500 && res.status !== 429) return res;
       lastErr = new Error(`http ${res.status}`);
@@ -46,14 +92,19 @@ async function fetchWithRetry(url: string, init: RequestInit, attempts = 4, time
 }
 
 /** Groq, если есть ключ, иначе бесплатный Pollinations (без ключа). */
-export async function generate(system: string, user: string): Promise<LlmResult> {
+export async function generate(system: string, user: string, maxTokens = 2200): Promise<LlmResult> {
   const groq = process.env.GROQ_API_KEY;
   if (groq) {
-    const models = [process.env.GROQ_MODEL, "openai/gpt-oss-120b", "openai/gpt-oss-20b"].filter(
+    // Дешёвая модель идёт первой: у организации общий суточный лимит токенов,
+    // и «120b» первой его выбирает. Если лимит исчерпан, Groq отвечает 429 —
+    // тогда переходим на «20b», а если и он недоступен, отдаём деградационный
+    // разбор по нормам (не пустоту и не слабый бесплатный провайдер).
+    const models = [process.env.GROQ_MODEL, "openai/gpt-oss-20b", "openai/gpt-oss-120b"].filter(
       (m): m is string => Boolean(m),
     );
     for (const model of models) {
       try {
+        const est = estimateTokens(system) + estimateTokens(user) + maxTokens;
         const r = await fetchWithRetry(GROQ_URL, {
           method: "POST",
           headers: { "Content-Type": "application/json", Authorization: `Bearer ${groq}` },
@@ -64,17 +115,20 @@ export async function generate(system: string, user: string): Promise<LlmResult>
               { role: "user", content: user },
             ],
             temperature: 0.4,
-            max_tokens: 2200,
+            max_tokens: maxTokens,
             reasoning_effort: "low",
           }),
-        }, 2, 45_000);
+        }, 3, 45_000, est);
         if (r.ok) {
           const j = (await r.json()) as any;
           const text = j?.choices?.[0]?.message?.content;
+          tokenLog.push({ at: Date.now(), tokens: est });
           if (text) return { text: String(text).trim(), provider: `groq:${model}` };
+        } else if (r.status === 429) {
+          console.error(`[llm] Groq ${model}: лимит токенов в минуту, пробуем следующую модель`);
         }
-      } catch {
-        /* запасной провайдер */
+      } catch (e) {
+        console.error(`[llm] Groq ${model}: ${String(e).slice(0, 160)}`);
       }
     }
   }
@@ -206,6 +260,34 @@ export async function generateFast(
     }
   }
   return generateQuick(system, user, budgetMs);
+}
+
+/**
+ * Длинная генерация (юридический разбор).
+ *
+ * У моделей gpt-oss reasoning-токены считаются в общий лимит max_tokens,
+ * поэтому обычные 2200 токенов на ответ не хватает: текст обрывался на
+ * середине и последние блоки («Куда обращаться», «Последствия», цена)
+ * до клиента не доходили. Здесь лимит заметно выше.
+ */
+export async function generateLong(
+  system: string,
+  user: string,
+  budgetMs = 150_000,
+  maxTokens = 2500,
+): Promise<LlmResult | null> {
+  let timer: NodeJS.Timeout | undefined;
+  const guard = new Promise<null>((resolve) => {
+    timer = setTimeout(() => resolve(null), budgetMs);
+  });
+  const work = generate(system, user, maxTokens).catch(() => null);
+  try {
+    return await Promise.race([work, guard]);
+  } catch {
+    return null;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 /**

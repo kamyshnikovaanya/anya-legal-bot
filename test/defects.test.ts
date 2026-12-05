@@ -1,8 +1,17 @@
 import { describe, expect, test } from "bun:test";
-import { stripInventedActs, loadLawbase, sourcesBlock, unverifiedCitations } from "../src/lawbase";
+import {
+  stripInventedActs,
+  loadLawbase,
+  sourcesBlock,
+  unverifiedCitations,
+  detectIndustry,
+  relevantNorms,
+} from "../src/lawbase";
 import { payableTotal, priceForOrder, calcQuote } from "../src/pricing";
 import { normalizeLabel, menuAction } from "../src/menu";
 import { parseClientClaim, matchClientClaim } from "../src/clientpay";
+import { checkQuality } from "../src/lawyer";
+import { sanitizePost } from "../src/posttext";
 import type { Order } from "../src/db";
 
 describe("D2: выдуманные номера актов вычищаются", () => {
@@ -166,5 +175,76 @@ describe("D1: оплата по сообщению клиента", () => {
   test("без суммы — подтверждения нет", () => {
     const c = parseClientClaim("я оплатил");
     expect(c.amount).toBeNull();
+  });
+});
+
+describe("D4: отраслевой подбор норм", () => {
+  const cases: [string, string, string][] = [
+    ["labor", "Меня уволили за прогул, как восстановиться на работе?", "ТК РФ"],
+    ["consumer", "Купил смартфон, магазин отказывается менять товар по закону о защите прав потребителей", "Закон РФ № 2300-1"],
+    ["housing", "Сосед сверху сверлит ночью, шумит до утра, какие нормы ЖКХ применить?", "ЖК РФ"],
+    ["contract", "Подрядчик взял предоплату за ремонт кухни и пропал, работу не начал", "ГК РФ"],
+    ["personaldata", "Интернет-магазин передал мои персональные данные третьему лицу без согласия", "ФЗ № 152-ФЗ"],
+    ["tax", "Сдаю квартиру в аренду как самозанятый, какие налоги положены по НК РФ?", "НК РФ"],
+    ["alimony", "Муж не платит алименты 8 месяцев, как взыскать алименты на ребёнка?", "СК РФ"],
+    ["ip", "Фотограф опубликовал мои фотографии и использует их в рекламе, авторские права", "ГК РФ"],
+    ["inheritance", "Умерла мама, завещание в пользу младшего брата, я был наследником по закону", "ГК РФ"],
+  ];
+
+  for (const [id, q, act] of cases) {
+    test(`вопрос «${id}» → нормы своей отрасли (${act})`, () => {
+      const ind = detectIndustry(q);
+      expect(ind?.id).toBe(id);
+      const norms = relevantNorms(q);
+      expect(norms.length).toBeGreaterThan(0);
+      expect(norms.every((n) => ind!.acts.includes(n.short))).toBe(true);
+      expect(norms.some((n) => n.short === act)).toBe(true);
+    });
+  }
+
+  test("вопрос про подряд не уходит в защиту прав потребителей", () => {
+    const norms = relevantNorms("Подрядчик взял предоплату за ремонт кухни 40000 рублей и пропал");
+    expect(norms.some((n) => n.short === "Закон РФ № 2300-1")).toBe(false);
+  });
+});
+
+describe("Качество ответа: обязательные блоки", () => {
+  const full = [
+    "Вывод: нарушены права клиента.",
+    "Правовое обоснование: ТК РФ ст. 81, ТК РФ ст. 178, ТК РФ ст. 192.",
+    "Пошаговый план действий:",
+    "1) напишите жалобу в трудовую инспекцию.",
+    "2) подайте иск в суд.",
+    "3) соберите документы.",
+    "4) получите копию приказа.",
+    "5) направьте ответ.",
+    "Документы: копия приказа, трудовой договор.",
+    "Куда обращаться: в трудовую инспекцию или в суд.",
+    "Последствия: если не обратиться, срок исковой давности пройдёт.",
+    "Риски и типичные ошибки: типичная ошибка — не получить копию приказа.",
+    "Как добиться результата: обжалуйте приказ и восстановите рабочий день.",
+    "Итог и услуга: консультация юриста 3 000 ₽, срок 1 день.",
+  ].join("\n");
+
+  test("все обязательные блоки найдены", () => {
+    const q = checkQuality(full);
+    expect(q.hasAppeal).toBe(true);
+    expect(q.hasConsequences).toBe(true);
+    expect(q.hasResult).toBe(true);
+    expect(q.hasDocuments).toBe(true);
+    expect(q.hasRisks).toBe(true);
+    expect(q.hasPrice).toBe(true);
+  });
+
+  test("ответ без блоков получает замечания", () => {
+    const q = checkQuality("Короткий ответ без разделов и без норм.");
+    expect(q.issues.length).toBeGreaterThan(0);
+  });
+});
+
+describe("Рассуждения модели не попадают к клиенту", () => {
+  test("английские «мысли» в начале вырезаются", () => {
+    const raw = "We need to follow only norms list. Let's think about the case.\n\nВывод: всё по закону.";
+    expect(sanitizePost(raw).startsWith("Вывод")).toBe(true);
   });
 });

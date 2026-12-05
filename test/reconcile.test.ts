@@ -83,17 +83,17 @@ describe("сверка выписки с заказами", () => {
   });
 
   test("допуск в 1 копейку: оплата с округлением засчитывается", () => {
-    const order = createOrder(7003, "clientC", "contract_review", 12000, "ru");
-    updateOrder(order.id, { status: "awaiting" });
-    const exact = payableTotal(order);
+    // У orderA копейки = 1, поэтому платёж на копейку меньше не может принадлежать
+    // другому заказу (у заказов с базой > 0 копейки всегда 1..99) — принимаем.
+    const exact = payableTotal(orderA);
     addStatement([{ ts: Date.now(), amount: exact - 0.01, payer: "ОШИБКА ОКРУГЛЕНИЯ", raw: "sber:uuid-c" }]);
     const row = findPaymentForOrder(
-      order.base_price,
+      orderA.base_price,
       exact,
-      order.created_at,
+      orderA.created_at,
       ESCALATION_PER_DAY,
-      order.kopecks ?? 0,
-      order.id,
+      orderA.kopecks ?? 0,
+      orderA.id,
     );
     expect(row).not.toBeNull();
     expect(Math.abs(row!.amount - exact)).toBeLessThanOrEqual(0.011);

@@ -71,9 +71,36 @@ export function trimToSentence(text: string, max = 100000): string {
   return t;
 }
 
+/**
+ * Убирает «мысли модели» из начала текста.
+ *
+ * Некоторые модели (gpt-oss с reasoning) начинают ответ служебными
+ * рассуждениями на английском («We need to…», «Let me check…»). Клиенту
+ * это видеть нельзя: убираем ведущие абзацы, где почти нет кириллицы.
+ */
+export function stripMetaReasoning(text: string): string {
+  let t = (text || "").trim();
+  if (!t) return t;
+  const paras = t.split(/\n{2,}/);
+  let i = 0;
+  while (i < paras.length) {
+    const p = paras[i];
+    const cyr = (p.match(/[а-яёА-ЯЁ]/g) || []).length;
+    const lat = (p.match(/[a-zA-Z]/g) || []).length;
+    const isMeta =
+      /^(we need|we must|let's|the user|user asks|need to|ok,|okay,|first,|now,|note:|thinking|reasoning)/i.test(
+        p.trim(),
+      ) || (lat > 20 && cyr < lat / 3);
+    if (!isMeta) break;
+    i += 1;
+  }
+  if (i === 0) return t;
+  return paras.slice(i).join("\n\n").trim() || t;
+}
+
 /** Полная очистка текста поста. */
 export function sanitizePost(text: string): string {
-  return trimToSentence(cleanMarkdown(stripClaims(text)));
+  return trimToSentence(cleanMarkdown(stripClaims(stripMetaReasoning(text))));
 }
 
 /** Короткая подпись под фото: первые целые предложения. */

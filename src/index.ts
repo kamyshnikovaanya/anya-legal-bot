@@ -7,13 +7,13 @@ import {
   isAdmin, setAdmin, loadAdmin, appendAnswer, openOrders, awaitingOrders, paidOrders, kvGet, kvSet,
   type Order,
 } from "./db";
-import { generateQuick, generateFallback, transcribeAudio, describeImage, hasGroq, translate, detectLanguageLLM } from "./llm";
+import { generateQuick, generateLong, generateFallback, transcribeAudio, describeImage, hasGroq, translate, detectLanguageLLM } from "./llm";
 import { downloadTelegramFile, toMp3, extractAudio, extractFrames, extractTextFromFile } from "./media";
 import { mainKeyboard, serviceCard, priceList, categoryKeyboard, serviceKeyboard, languageKeyboard, cabinetKeyboard, areaKeyboard } from "./texts";
 import { calcStep } from "./calcroute";
 import { activeSub, chargeSub, startSub, closeExpiredSubs, subsToRemind, markSubReminded, subLine, fmtDate as subDate } from "./subs";
 import { startFlow, getFlow, clearFlow, saveAnswers } from "./state";
-import { degradedLegalAnswer, normsForTopic } from "./degrade";
+import { degradedLegalAnswer, fillMissingBlocks as fillMissingBlocksShared, normsForTopic } from "./degrade";
 import { splitText } from "./split";
 import { findPayment, findPaymentForOrder, markMatched, parseStatementFile, parseText, addStatement, statementSummary } from "./statement";
 import { fetchIncoming, isSeen, markSeen, sberConfigured } from "./sber";
@@ -562,14 +562,14 @@ async function startWork(chatId: number, orderId: number) {
   let draft = "";
   // Жёсткий лимит времени: клиент не должен ждать вечно. 90 с на ответ, 60 с на перегенерацию.
   try {
-    const res = await generateQuick(sys, prompt, 90_000);
+    const res = await generateLong(sys, prompt, 120_000);
     draft = sanitizePost(res?.text || "");
     // Если модель сослалась на нормы, которых нет в проверенной базе, — перегенерируем с уточнением.
     const bad = unverifiedCitations(draft);
     const dups = duplicateCitations(draft);
     const inv = inventedActs(draft);
     if (bad.length || dups.length || inv.length) {
-      const fixed = await generateQuick(
+      const fixed = await generateLong(
         sys + citationFixPrompt(bad) + duplicateFixPrompt(dups) + inventedActsPrompt(inv),
         prompt,
         60_000,
@@ -594,7 +594,7 @@ async function startWork(chatId: number, orderId: number) {
     const q2 = checkQuality(draft);
     if (q2.issues.length) {
       try {
-        const fixed2 = await generateQuick(sys + qualityFixPrompt(q2), prompt, 60_000);
+        const fixed2 = await generateLong(sys + qualityFixPrompt(q2), prompt, 120_000);
         const cand2 = sanitizePost(fixed2?.text || "");
         if (cand2 && checkQuality(cand2).issues.length < q2.issues.length) draft = stripInventedActs(cand2);
       } catch {
@@ -1785,6 +1785,25 @@ async function handleText(chatId: number, userId: number, username: string, text
  * Полный ответ юриста по свободному вопросу: только нормы из проверенной базы,
  * сверка ссылок, источники. Используется и в бесплатной диагностике, и после оплаты.
  */
+/**
+ * Дополняет ответ недостающими обязательными блоками («Куда обращаться»,
+ * «Последствия», «Как добиться результата», «Документы», «Риски», «Итог и услуга»).
+ * Тексты берутся из проверенной базы норм — без выдуманных реквизитов.
+ */
+function fillMissingBlocks(answer: string, topic: string): string {
+  return fillMissingBlocksShared(answer, topic, (a) => {
+    const q = checkQuality(a);
+    return {
+      hasDocuments: q.hasDocuments,
+      hasAppeal: q.hasAppeal,
+      hasConsequences: q.hasConsequences,
+      hasRisks: q.hasRisks,
+      hasResult: q.hasResult,
+      hasPrice: q.hasPrice,
+    };
+  });
+}
+
 async function produceLegalAnswer(
   userId: number,
   text: string,
@@ -1801,7 +1820,7 @@ async function produceLegalAnswer(
   const t0 = Date.now();
   let answer = "";
   try {
-    const res = await generateQuick(sys, historyText(turns) + "Вопрос клиента: " + text, 150_000);
+    const res = await generateLong(sys, historyText(turns) + "Вопрос клиента: " + text, 150_000);
     answer = sanitizePost(res?.text || "");
     // перегенерация, если модель сослалась на непроверенные нормы
     const bad = unverifiedCitations(answer);
@@ -1809,10 +1828,10 @@ async function produceLegalAnswer(
     const inv = inventedActs(answer);
     if ((bad.length || dups.length || inv.length) && Date.now() - t0 < 100_000) {
       try {
-        const fixed = await generateQuick(
+        const fixed = await generateLong(
           sys + citationFixPrompt(bad) + duplicateFixPrompt(dups) + inventedActsPrompt(inv),
           historyText(turns) + "Вопрос клиента: " + text,
-          60_000,
+          90_000,
         );
         const cand = sanitizePost(fixed?.text || "");
         // Пустая или обрезанная перегенерация не должна затирать нормальный ответ.
@@ -1830,24 +1849,33 @@ async function produceLegalAnswer(
     }
     // Выдуманные реквизиты актов клиенту не показываем.
     answer = stripInventedActs(answer);
-    // Качество ответа: объём, число норм, шаги, документы, риски, услуга из прайса.
-    const quality = checkQuality(answer);
-    if (quality.issues.length && Date.now() - t0 < 150_000) {
+    // Качество ответа: объём, число норм, шаги, документы, обращения, последствия,
+    // риски, результат и услуга из прайса. До двух попыток перегенерации —
+    // берём лучший вариант по числу замечаний.
+    let quality = checkQuality(answer);
+    for (let attempt = 0; attempt < 2 && quality.issues.length && Date.now() - t0 < 200_000; attempt++) {
       try {
-        const fixed = await generateQuick(
+        const fixed = await generateLong(
           sys + qualityFixPrompt(quality),
           historyText(turns) + "Вопрос клиента: " + text,
-          60_000,
+          120_000,
         );
-        const cand = sanitizePost(fixed?.text || "");
+        const cand = stripInventedActs(sanitizePost(fixed?.text || ""));
+        if (!cand || cand.length < 200) continue;
+        // Не берём вариант с непроверенными или выдуманными ссылками.
+        if (unverifiedCitations(cand).length || inventedActs(cand).length) continue;
         const candQ = checkQuality(cand);
-        if (cand && candQ.issues.length < quality.issues.length) {
-          answer = stripInventedActs(cand);
+        if (candQ.issues.length < quality.issues.length) {
+          answer = cand;
+          quality = candQ;
         }
       } catch (e) {
         console.error("lawyer quality regen", e);
       }
     }
+    // Добиваем недостающие обязательные блоки по нормам из базы: ответ
+    // клиенту всегда полный, даже если модель ответила коротко или частично.
+    answer = fillMissingBlocks(answer, text);
     // Рабочие ссылки на тексты норм и блок «Источники» с полными реквизитами.
     answer = attachSources(answer);
     const srcBlock = sourcesBlock(answer);
@@ -1858,7 +1886,7 @@ async function produceLegalAnswer(
   if ((!answer || answer.length < 40) && Date.now() - t0 < 170_000) {
     // Вторая попытка: модель могла не уложиться в бюджет времени или упереться в лимит.
     try {
-      const retry = await generateQuick(sys, historyText(turns) + "Вопрос клиента: " + text, 120_000);
+      const retry = await generateLong(sys, historyText(turns) + "Вопрос клиента: " + text, 150_000);
       if (retry && retry.text) answer = stripInventedActs(attachSources(sanitizePost(retry.text)));
     } catch (e) {
       console.error("lawyer retry", e);

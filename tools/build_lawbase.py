@@ -19,6 +19,8 @@ from lawbase_text import SUMM  # noqa: E402
 
 HEADS = {}
 hp = os.path.join(ROOT, "tmp", "heads_all.json")
+if not os.path.exists(hp):
+    hp = "/workspace/legal-bot-tmp/tmp/heads_all.json"
 if os.path.exists(hp):
     HEADS = json.load(open(hp, encoding="utf-8"))
 
@@ -130,5 +132,6 @@ if __name__ == "__main__":
 
     bl = {code: basis_lines(code) for code in PLAN}
     bp = os.path.join(ROOT, "tmp", "basis_lines.json")
+    os.makedirs(os.path.dirname(bp), exist_ok=True)
     json.dump(bl, open(bp, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
     print("basis_lines.json:", len(bl), "услуг ->", bp)
