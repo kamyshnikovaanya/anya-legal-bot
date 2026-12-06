@@ -77,6 +77,10 @@ export type MyTaxConfig = {
 function refreshFile(): string {
   return join(env("DATA_DIR") || "/data", "fns_refresh_token.enc");
 }
+/** Имя файла, который кладётся в снимок bot-data и восстанавливается в /data. */
+export function lknpdTokenFile(): string {
+  return join(env("DATA_DIR") || "/data", "lknpd-token.enc");
+}
 /** Старый файл с открытым токеном (до шифрования) — только для чтения и миграции. */
 function legacyRefreshFile(): string {
   return join(env("DATA_DIR") || "/data", "fns_refresh_token");
@@ -125,6 +129,10 @@ function readStoredRefreshToken(): string {
       const dec = decryptToken(readFileSync(refreshFile(), "utf8"));
       if (dec) return dec;
     }
+    if (existsSync(lknpdTokenFile())) {
+      const dec = decryptToken(readFileSync(lknpdTokenFile(), "utf8"));
+      if (dec) return dec;
+    }
   } catch {
     /* игнорируем */
   }
@@ -163,6 +171,13 @@ export function storeRefreshToken(token: string): void {
       return;
     }
     writeFileSync(refreshFile(), blob, { mode: 0o600 });
+    // Дублируем в data/lknpd-token.enc — этот файл попадает в снимок bot-data
+    // и восстанавливается в /data при каждом запуске бота.
+    try {
+      writeFileSync(lknpdTokenFile(), blob, { mode: 0o600 });
+    } catch {
+      /* не критично */
+    }
     // Дублируем в kv: база снимкается в bot-data, токен не теряется при рестарте.
     kvSet(TOKEN_KV_KEY, blob);
   } catch {
@@ -521,6 +536,7 @@ function loadChallenge(): SmsChallenge | null {
 /** Нормализовать телефон: 11 цифр, без + и пробелов. */
 function normalizePhone(phone: string): string {
   const digits = phone.replace(/\D/g, "");
+  // 11 цифр: 7 + 10 (российский номер). 10 цифр: добавляем 7.
   if (digits.length === 11) return digits;
   if (digits.length === 10) return `7${digits}`;
   return "";
@@ -533,10 +549,25 @@ export async function startSmsAuth(
   const p = normalizePhone(phone);
   if (!p) return { ok: false, error: "Некорректный телефон: нужно 11 цифр" };
   // ФНС: старт SMS — только /api/v1 (v2 отдаёт 422 «Ошибка верификации»).
+  // ФНС: старт SMS — только /api/v1. v2 всегда отвечает 422 «Ошибка верификации».
+  // requireTpToBeActive=false — старт проходит, даже если статус самозанятого
+  // ещё не подтверждён ФНС (живая проверка: /api/v1 → 200, /api/v2 → 422).
   const res = await postJson("/api/v1/auth/challenge/sms/start", {
     phone: p,
+    requireTpToBeActive: false,
+    deviceInfo: deviceInfo(myTaxConfig()),
   });
-  if (!res.ok) return { ok: false, error: res.error };
+  if (!res.ok) {
+    // 422 «Ошибка верификации» = ФНС не признала этот вход.
+    if (/422/.test(res.error) && /Ошибка верификаци|validation/i.test(res.error)) {
+      return {
+        ok: false,
+        error:
+          "ФНС не подтвердила вход по SMS. Чаще всего это значит, что статус самозанятого ещё не подтверждён в приложении «Мой налог» — подтверди его там и повтори /fns_sms.",
+      };
+    }
+    return { ok: false, error: res.error };
+  }
   const challengeToken = String(res.data.challengeToken || "");
   if (!challengeToken) return { ok: false, error: "ФНС не вернула challengeToken" };
   saveChallenge({ phone: p, challengeToken, at: Date.now() });
@@ -574,7 +605,10 @@ export async function completeSmsAuth(
 /** Диагностика настройки чекирования ФНС (без вывода секретов). */
 export function fnsStatusText(): string {
   const c = myTaxConfig();
-  const hasFile = existsSync(refreshFile()) || existsSync(legacyRefreshFile());
+  const hasFile =
+    existsSync(refreshFile()) ||
+    existsSync(lknpdTokenFile()) ||
+    existsSync(legacyRefreshFile());
   let hasKv = false;
   try {
     hasKv = !!kvGet(TOKEN_KV_KEY);
@@ -590,6 +624,8 @@ export function fnsStatusText(): string {
     `• refresh-токен в снимке состояния (kv): ${hasKv ? "есть" : "нет"}`,
     `• шифрование токена: ${encKey() ? "AES-256-GCM (FNS_ENC_KEY)" : "выключено — FNS_ENC_KEY не задан"}`,
     `• deviceId: ${deviceId().length} симв.`,
-    c.refreshToken || hasFile || hasKv ? "→ Чеки выдаются." : "→ Нет доступа: нужен вход по SMS (/fns_sms) или логин/пароль.",
+    c.refreshToken || hasFile || hasKv
+      ? "→ Чеки выдаются."
+      : "→ Нет доступа: нужен вход по SMS (/fns_sms +79531699011, затем /fns_code <код>) или логин/пароль ЛК НПД (FNS_LOGIN/FNS_PASSWORD).",
   ].join("\n");
 }
