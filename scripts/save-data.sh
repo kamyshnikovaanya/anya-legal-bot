@@ -65,7 +65,18 @@ if [ -z "${tables// }" ]; then
 fi
 log "снимок базы: таблицы [$(echo "$tables" | tr '\n' ' ')], $(counts "$tmp/legal-bot.sqlite")"
 
-tar czf "$tmp/snapshot.tgz" -C "$tmp" legal-bot.sqlite
+# Зашифрованный refresh-токен ФНС (AES-256-GCM, FNS_ENC_KEY) едет вместе
+# со снимком: файл data/lknpd-token.enc восстанавливается в /data при старте,
+# поэтому «Мой налог» работает без повторного входа по SMS.
+token_src="$DATA_DIR/lknpd-token.enc"
+rm -f "$tmp/lknpd-token.enc"
+if [ -f "$token_src" ]; then
+  cp -f "$token_src" "$tmp/lknpd-token.enc"
+  log "токен ФНС добавлен в снимок ($(wc -c < "$tmp/lknpd-token.enc") байт)"
+fi
+
+tar czf "$tmp/snapshot.tgz" -C "$tmp" legal-bot.sqlite lknpd-token.enc 2>/dev/null || \
+  tar czf "$tmp/snapshot.tgz" -C "$tmp" legal-bot.sqlite
 if [ ! -s "$tmp/snapshot.tgz" ]; then
   log "tar не собрал архив — снимок пропущен"
   exit 0

@@ -13,8 +13,7 @@
 import { describe, expect, test, beforeAll } from "bun:test";
 import { createHash, createHmac } from "node:crypto";
 
-const DATA_DIR = "/tmp/legal-bot-test";
-process.env.DATA_DIR = DATA_DIR;
+
 process.env.ROBOKASSA_LOGIN = "testlogin";
 process.env.ROBOKASSA_PASSWORD = "pass1";
 process.env.ROBOKASSA_PASSWORD2 = "pass2";

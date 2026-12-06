@@ -116,14 +116,15 @@ describe("Кнопки меню: нормализация подписей", () 
   test("эмодзи, регистр и «ё» не мешают", () => {
     expect(menuAction("❓ Помощь")?.kind).toBe("help");
     expect(menuAction("❓ помощь")?.kind).toBe("help");
-    expect(menuAction("💰 Все цены и правила")?.kind).toBe("prices");
+    expect(menuAction("⚖️ Услуги и цены")?.kind).toBe("services");
+    expect(menuAction("🆓 Бесплатная диагностика — 0 ₽")?.kind).toBe("diag");
+    expect(menuAction("📋 Мои заказы и оплата")?.kind).toBe("orders");
     expect(menuAction("🏠 Меню")?.kind).toBe("menu");
     expect(menuAction("🔎 Найти юриста в моём городе")?.kind).toBe("city_lawyer");
     expect(menuAction("👩‍⚖️ Обо мне")?.kind).toBe("about");
     expect(menuAction("🌐 Язык")?.kind).toBe("lang");
-    expect(menuAction("📢 Канал блога")?.kind).toBe("channel");
+    expect(menuAction("📢 Канал — @anya_legal_help")?.kind).toBe("channel");
     expect(menuAction("📋 Мои заказы")?.kind).toBe("orders");
-    expect(menuAction("⚖️ Выбрать услугу")?.kind).toBe("services");
   });
 
   test("название отрасли из меню и из полного названия", () => {

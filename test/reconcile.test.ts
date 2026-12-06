@@ -10,8 +10,6 @@
 
 import { describe, expect, test, beforeAll } from "bun:test";
 
-const DATA_DIR = "/tmp/legal-bot-reconcile-test";
-process.env.DATA_DIR = DATA_DIR;
 
 const { createOrder, getOrder, updateOrder } = await import("../src/db");
 const { addStatement, findPaymentForOrder, markMatched, listStatement } = await import("../src/statement");

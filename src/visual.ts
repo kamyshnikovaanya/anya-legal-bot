@@ -129,7 +129,7 @@ const HASH_KEY = "promo:gen_hashes";
 const GEN_DHASH_KEY = "promo:gen_dhashes";
 
 /** Отпечаток картинки 8×8 — чтобы замечать визуально одинаковые кадры. */
-async function dhash(file: string): Promise<string> {
+export async function dhash(file: string): Promise<string> {
   try {
     const proc = Bun.spawn(
       [ffmpegPath(), "-hide_banner", "-loglevel", "error", "-i", file, "-vf", "scale=9:8,format=gray", "-f", "rawvideo", "-"],
@@ -150,7 +150,7 @@ async function dhash(file: string): Promise<string> {
   }
 }
 
-function hamming(a: string, b: string): number {
+export function hamming(a: string, b: string): number {
   if (!a || !b || a.length !== b.length) return 99;
   let d = 0;
   for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) d++;
@@ -174,6 +174,13 @@ export async function rememberGeneratedHash(file: string): Promise<void> {
   if (gen.includes(h)) return;
   gen.push(h);
   kvSet(GEN_DHASH_KEY, gen.slice(-60).join("|||"));
+}
+
+/** Отпечатки уже опубликованных и сгенерированных картинок — по картинке, а не по имени. */
+export function publishedHashes(): string[] {
+  const seen = (kvGet(HASH_KEY) || "").split("|||").filter(Boolean);
+  const gen = (kvGet(GEN_DHASH_KEY) || "").split("|||").filter(Boolean);
+  return [...seen, ...gen];
 }
 
 /** Запоминает отпечаток опубликованной картинки. */

@@ -129,6 +129,14 @@ if [ "$clone_rc" -eq 0 ]; then
         extracted=1
         log "база найдена в архиве: $found"
       fi
+      # Зашифрованный refresh-токен ФНС (AES-256-GCM, FNS_ENC_KEY) — тоже часть
+      # снимка: возвращаем его в /data, чтобы «Мой налог» работал без нового входа.
+      tok="$(find "$work" -maxdepth 3 -type f -name 'lknpd-token.enc' 2>/dev/null | head -1)"
+      if [ -n "$tok" ]; then
+        cp -f "$tok" "$DATA_DIR/lknpd-token.enc"
+        chmod 600 "$DATA_DIR/lknpd-token.enc" 2>/dev/null || true
+        log "токен ФНС восстановлен: $DATA_DIR/lknpd-token.enc"
+      fi
       rm -rf "$work"
 
       if [ -f "$DATA_DIR/legal-bot.sqlite" ]; then

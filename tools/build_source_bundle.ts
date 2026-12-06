@@ -7,7 +7,7 @@
 import { readFileSync, writeFileSync, readdirSync, statSync } from "node:fs";
 import { join, relative } from "node:path";
 
-const ROOT = "/workspace/legal-bot";
+const ROOT = process.env.BUNDLE_ROOT || "/workspace/legal-bot";
 const OUT = process.argv[2] || "/tmp/source-bundle-new.json";
 
 const SKIP_DIRS = new Set(["node_modules", "tmp", ".git", "assets-site"]);

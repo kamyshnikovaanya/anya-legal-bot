@@ -367,7 +367,7 @@ export function cartoonCaption(idea: CartoonIdea): string {
     `🎬 ${idea.topic}\n\n` +
     `Отрасль: ${title}.\n` +
     (svc ? `Услуга по теме: «${svc.title}» — ${money(svc.price)}.\nОснование: ${svc.basis.slice(0, 2).join("; ")}.\n` : "") +
-    `\nРазберём вашу ситуацию онлайн.`
+    `\nРазберём вашу ситуацию онлайн: @anyakam_legal_bot`
   );
 }
 
@@ -433,7 +433,7 @@ export async function publishCartoon(idea: CartoonIdea): Promise<{ id: number; t
   const id = await sendVideo(CHANNEL_ID, file, cartoonCaption(idea));
   pushTo(USED, idea.topic);
   rememberChannelText(cartoonCaption(idea));
-  kvSet("channel:last_post_day", new Date().toISOString().slice(0, 10));
+  kvSet("channel:last_cartoon_day", new Date().toISOString().slice(0, 10));
   clearPreview();
   try {
     await rm(file, { force: true });

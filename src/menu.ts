@@ -28,6 +28,7 @@ export function normalizeLabel(text: string): string {
 export type MenuAction =
   | { kind: "cabinet" }
   | { kind: "services" }
+  | { kind: "diag" }
   | { kind: "prices" }
   | { kind: "calculator" }
   | { kind: "orders" }
@@ -43,12 +44,16 @@ export type MenuAction =
 const MAIN_BUTTONS: [string, MenuAction][] = [
   ["👩‍💼 Кабинет Анны", { kind: "cabinet" }],
   ["кабинет анны", { kind: "cabinet" }],
-  ["⚖️ Выбрать услугу", { kind: "services" }],
-  ["выбрать услугу", { kind: "services" }],
-  ["💰 Все цены и правила", { kind: "prices" }],
-  ["все цены и правила", { kind: "prices" }],
+  ["⚖️ Услуги и цены", { kind: "services" }],
+  ["услуги и цены", { kind: "services" }],
+  ["🆓 Бесплатная диагностика — 0 ₽", { kind: "diag" }],
+  ["бесплатная диагностика 0 ₽", { kind: "diag" }],
+  ["🆓 Бесплатная диагностика", { kind: "diag" }],
+  ["бесплатная диагностика", { kind: "diag" }],
   ["🧮 Калькулятор цены", { kind: "calculator" }],
   ["калькулятор цены", { kind: "calculator" }],
+  ["📋 Мои заказы и оплата", { kind: "orders" }],
+  ["мои заказы и оплата", { kind: "orders" }],
   ["📋 Мои заказы", { kind: "orders" }],
   ["мои заказы", { kind: "orders" }],
   ["🔎 Найти юриста в моём городе", { kind: "city_lawyer" }],
@@ -57,8 +62,10 @@ const MAIN_BUTTONS: [string, MenuAction][] = [
   ["язык", { kind: "lang" }],
   ["👩‍⚖️ Обо мне", { kind: "about" }],
   ["обо мне", { kind: "about" }],
-  ["📢 Канал блога", { kind: "channel" }],
-  ["канал блога", { kind: "channel" }],
+  ["📢 Канал — @anya_legal_help", { kind: "channel" }],
+  ["канал @anya_legal_help", { kind: "channel" }],
+  ["📢 Канал", { kind: "channel" }],
+  ["канал", { kind: "channel" }],
   ["❓ Помощь", { kind: "help" }],
   ["помощь", { kind: "help" }],
   ["🏠 Меню", { kind: "menu" }],

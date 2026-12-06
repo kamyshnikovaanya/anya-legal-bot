@@ -4,28 +4,31 @@ import { ESCALATION_PER_DAY } from "./catalog";
 
 const money = (n: number) => n.toLocaleString("ru-RU") + " ₽";
 
-/** Постоянное меню: раздел услуг, цены, заказы, язык, о себе, помощь. */
+/**
+ * Постоянное меню: одна колонка, эмодзи, только рабочие пункты.
+ * Состав — по фактическому каталогу услуг:
+ * Услуги и цены; Бесплатная диагностика (0 ₽); Мои заказы и оплата;
+ * Калькулятор цены; Найти юриста в моём городе; Канал; Обо мне; Язык; Помощь.
+ * «Меню» доступно всегда. «Кабинет Анны» — только владельцу.
+ */
 export function mainKeyboard(admin = false): {
   keyboard: string[][];
   resize_keyboard: true;
   is_persistent: true;
 } {
-  const cats = servicesByCategory().map((c) => CATEGORY_SHORT[c.category] ?? c.title);
   const rows: string[][] = [];
-  // Кнопка кабинета — первой строкой, чтобы Анна видела её сразу.
+  // Кабинет — только Анне (постоянная клавиатура клиентам его не показывает).
   if (admin) rows.push(["👩‍💼 Кабинет Анны"]);
-  rows.push(["⚖️ Выбрать услугу"]);
-  for (let i = 0; i < cats.length; i += 2) rows.push(cats.slice(i, i + 2));
-  rows.push(["💰 Все цены и правила"]);
-  // Калькулятор — инструмент Анны: клиенту цену считает сам бот в диалоге.
-  if (admin) rows.push(["🧮 Калькулятор цены"]);
-  rows.push(["📋 Мои заказы"]);
-  // Бесплатный поиск юриста в городе клиента: кнопка в главном меню.
+  rows.push(["⚖️ Услуги и цены"]);
+  rows.push(["🆓 Бесплатная диагностика — 0 ₽"]);
+  rows.push(["📋 Мои заказы и оплата"]);
+  rows.push(["🧮 Калькулятор цены"]);
   rows.push(["🔎 Найти юриста в моём городе"]);
-  rows.push(["🌐 Язык", "👩‍⚖️ Обо мне"]);
-  rows.push(["📢 Канал блога"]);
-  if (!admin) rows.push(["❓ Помощь"]);
-  if (admin) rows.push(["❓ Помощь", "🏠 Меню"]);
+  rows.push(["📢 Канал — @anya_legal_help"]);
+  rows.push(["👩‍⚖️ Обо мне"]);
+  rows.push(["🌐 Язык"]);
+  rows.push(["❓ Помощь"]);
+  rows.push(["🏠 Меню"]);
   return { keyboard: rows, resize_keyboard: true, is_persistent: true };
 }
 
@@ -43,8 +46,31 @@ export function serviceKeyboard(cat: Category): { inline_keyboard: { text: strin
   const rows = items.map((s) => [
     { text: `${s.emoji} ${s.title} — ${money(s.price)} (завтра ${money(s.price + ESCALATION_PER_DAY)})`, callback_data: `svc:${s.code}` },
   ]);
-  rows.push([{ text: "⬅️ К разделам", callback_data: "cat:__all" }]);
+  rows.push([
+    { text: "⬅️ Назад", callback_data: "cat:__all" },
+    { text: "🏠 Меню", callback_data: "menu" },
+  ]);
   return { inline_keyboard: rows };
+}
+
+/**
+ * Экран услуги: «Цена и условия», «Оплатить», «Мои заказы», «Назад», «Меню».
+ * «Назад» возвращает к списку услуг отрасли, «Меню» — в главное меню.
+ */
+export function serviceActionKeyboard(code: string): { inline_keyboard: { text: string; callback_data: string }[][] } {
+  const svc = SERVICES.find((x) => x.code === code);
+  const cat = svc?.category;
+  return {
+    inline_keyboard: [
+      [{ text: "💵 Цена и условия", callback_data: `svcinfo:${code}` }],
+      [{ text: "✅ Оплатить", callback_data: `svcbuy:${code}` }],
+      [{ text: "📋 Мои заказы", callback_data: "myorders" }],
+      [
+        { text: "⬅️ Назад", callback_data: cat ? `cat:${cat}` : "cat:__all" },
+        { text: "🏠 Меню", callback_data: "menu" },
+      ],
+    ],
+  };
 }
 
 /** Кабинет Анны: две кнопки продвижения (inline). */
@@ -54,6 +80,12 @@ export function cabinetKeyboard(): { inline_keyboard: { text: string; callback_d
       [{ text: "🖼 Опубликовать пост с Аней", callback_data: "cab:promo_post" }],
       [{ text: "📊 Опубликовать опрос", callback_data: "cab:promo_poll" }],
       [{ text: "🎬 Опубликовать мультик", callback_data: "cab:cartoon" }],
+      [{ text: "📋 План постов и опросов", callback_data: "cab:plan" }],
+      [{ text: "📈 Статус канала", callback_data: "cab:status" }],
+      [{ text: "⏸ Пауза автопостов", callback_data: "cab:pause" }],
+      [{ text: "▶️ Продолжить автопосты", callback_data: "cab:resume" }],
+      [{ text: "🎞 Опубликовать видео", callback_data: "cab:publish_video" }],
+      [{ text: "🧾 Отчёт по заказам", callback_data: "cab:report" }],
     ],
   };
 }

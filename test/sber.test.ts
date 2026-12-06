@@ -9,8 +9,6 @@
 
 import { describe, expect, test, beforeAll, afterAll } from "bun:test";
 
-const DATA_DIR = "/tmp/legal-bot-sber-test";
-process.env.DATA_DIR = DATA_DIR;
 
 const { fetchIncoming, normalizeTransactions, sberConfig, sberConfigured } = await import("../src/sber");
 

@@ -8,7 +8,6 @@
 import { describe, expect, test } from "bun:test";
 import * as XLSX from "xlsx";
 
-process.env.DATA_DIR = "/tmp/legal-bot-statement-test";
 
 const { parseStatementFile, addStatement, statementSummary } = await import("../src/statement");
 

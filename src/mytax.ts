@@ -17,6 +17,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:crypto";
+import { kvGet, kvSet } from "./db";
 
 const DEFAULT_API_BASE = "https://lknpd.nalog.ru";
 const USER_AGENT =
@@ -113,6 +114,10 @@ export function decryptToken(blob: string): string {
   }
 }
 
+/** Ключ в kv: шифрованный токен лежит вместе с базой, поэтому переживает
+ *  перезапуск бота и снимок состояния в ветку bot-data. */
+const TOKEN_KV_KEY = "fns:refresh_token:enc";
+
 function readStoredRefreshToken(): string {
   // 1) зашифрованный файл
   try {
@@ -123,7 +128,17 @@ function readStoredRefreshToken(): string {
   } catch {
     /* игнорируем */
   }
-  // 2) старый открытый файл — читаем и переносим в зашифрованный
+  // 2) токен в kv (переживает снимок состояния)
+  try {
+    const blob = kvGet(TOKEN_KV_KEY);
+    if (blob) {
+      const dec = decryptToken(blob);
+      if (dec) return dec;
+    }
+  } catch {
+    /* игнорируем */
+  }
+  // 3) старый открытый файл — читаем и переносим в зашифрованный
   try {
     if (existsSync(legacyRefreshFile())) {
       const plain = readFileSync(legacyRefreshFile(), "utf8").trim();
@@ -148,6 +163,8 @@ export function storeRefreshToken(token: string): void {
       return;
     }
     writeFileSync(refreshFile(), blob, { mode: 0o600 });
+    // Дублируем в kv: база снимкается в bot-data, токен не теряется при рестарте.
+    kvSet(TOKEN_KV_KEY, blob);
   } catch {
     /* не критично: токен останется в env */
   }
@@ -180,6 +197,14 @@ function deviceInfo(c: MyTaxConfig): Record<string, unknown> {
     sourceType: "WEB",
     appVersion: c.appVersion,
     metaDetails: { userAgent: USER_AGENT },
+    // ФНС требует deviceSource при проверке SMS-кода (иначе 422 validation.failed).
+    deviceSource: "WEB",
+    deviceId: c.deviceId,
+    appVersionName: c.appVersion,
+    osVersion: "Linux",
+    osName: "Linux",
+    manufacturer: "PC",
+    model: "PC",
   };
 }
 
@@ -454,10 +479,11 @@ export async function listIncomes(limit = 100): Promise<MyTaxResult<IncomeRow[]>
 /* ------------------ Вход по SMS (вместо логина/пароля) ------------------ */
 
 /**
- * Протокол входа в ЛК НПД по SMS:
- *  POST /api/v2/auth/challenge/sms/start  — запрос кода (возвращает challengeToken);
+ * Протокол входа в ЛК НПД по SMS (проверено на живом API ФНС):
+ *  POST /api/v1/auth/challenge/sms/start  — запрос кода (возвращает challengeToken);
  *  POST /api/v1/auth/challenge/sms/verify — проверка кода (возвращает token + refreshToken).
- * Старт и проверка идут по разным версиям API — это особенность ФНС.
+ * ВАЖНО: старт только по v1 — v2 отвечает 422 «Ошибка верификации».
+ * В verify обязателен deviceSource внутри deviceInfo, иначе 422 validation.failed.
  */
 
 function challengeFile(): string {
@@ -506,9 +532,9 @@ export async function startSmsAuth(
 ): Promise<{ ok: true; expireIn?: number } | { ok: false; error: string }> {
   const p = normalizePhone(phone);
   if (!p) return { ok: false, error: "Некорректный телефон: нужно 11 цифр" };
-  const res = await postJson("/api/v2/auth/challenge/sms/start", {
+  // ФНС: старт SMS — только /api/v1 (v2 отдаёт 422 «Ошибка верификации»).
+  const res = await postJson("/api/v1/auth/challenge/sms/start", {
     phone: p,
-    requireTpToBeActive: true,
   });
   if (!res.ok) return { ok: false, error: res.error };
   const challengeToken = String(res.data.challengeToken || "");
@@ -549,14 +575,21 @@ export async function completeSmsAuth(
 export function fnsStatusText(): string {
   const c = myTaxConfig();
   const hasFile = existsSync(refreshFile()) || existsSync(legacyRefreshFile());
+  let hasKv = false;
+  try {
+    hasKv = !!kvGet(TOKEN_KV_KEY);
+  } catch {
+    hasKv = false;
+  }
   return [
     "Статус ФНС (ЛК НПД):",
     `• ИНН в настройках: ${fnsInn() ? "задан" : "не задан (FNS_INN)"}`,
     `• Логин/пароль: ${c.login && c.password ? "заданы" : "не заданы"}`,
     `• refresh-токен в окружении: ${c.refreshToken ? "есть" : "нет"}`,
     `• refresh-токен на диске (/data): ${hasFile ? "есть" : "нет"}`,
+    `• refresh-токен в снимке состояния (kv): ${hasKv ? "есть" : "нет"}`,
     `• шифрование токена: ${encKey() ? "AES-256-GCM (FNS_ENC_KEY)" : "выключено — FNS_ENC_KEY не задан"}`,
     `• deviceId: ${deviceId().length} симв.`,
-    c.refreshToken || hasFile ? "→ Чеки выдаются." : "→ Нет доступа: нужен вход по SMS (/fns_sms) или логин/пароль.",
+    c.refreshToken || hasFile || hasKv ? "→ Чеки выдаются." : "→ Нет доступа: нужен вход по SMS (/fns_sms) или логин/пароль.",
   ].join("\n");
 }

@@ -2,6 +2,7 @@ import { kvGet, kvSet } from "./db";
 import { SERVICES } from "./catalog";
 import type { Lang } from "./i18n";
 import { basisBlock } from "./lawbase";
+import { templatePrompt } from "./answerTemplate";
 
 /**
  * Память диалога с клиентом: последние реплики, чтобы бот отвечал

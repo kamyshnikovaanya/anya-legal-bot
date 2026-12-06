@@ -9,8 +9,6 @@
 import { describe, expect, test, beforeAll } from "bun:test";
 import { createHmac } from "node:crypto";
 
-const DATA_DIR = "/tmp/legal-bot-prod-test";
-process.env.DATA_DIR = DATA_DIR;
 process.env.PAY_NOTIFY_SECRET = "prod-secret";
 
 const { createOrder, getOrder, updateOrder } = await import("../src/db");

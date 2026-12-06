@@ -20,6 +20,7 @@ import { splitPost, sanitizePost } from "./posttext";
 import { AREA_CATEGORIES, CHANNEL_ID, BOT_USERNAME } from "./areas";
 import { generateThemedImage, rememberImageHash, tooSimilar } from "./visual";
 import { pickImage, markImageUsed, poolFiles } from "./pool";
+import { selectPostImage } from "./postimage";
 
 const money = (n: number) => n.toLocaleString("ru-RU") + " ₽";
 
@@ -203,15 +204,10 @@ export async function promoPostText(idea: PostIdea): Promise<{ text: string; top
 /** Публикует подтверждённый пост с картинкой Анны. */
 export async function publishPromoPost(bot: Bot, idea: PostIdea): Promise<{ id: number; cat: Category; topic: string }> {
   const { text, topic } = await promoPostText(idea);
-  // Сначала пробуем сгенерировать уникальную 3D-картинку под тему; если не вышло — берём кадр из пула.
-  let image = idea.image;
-  const generated = await generateThemedImage(topic);
-  if (generated) image = generated;
-  else if (await tooSimilar(image)) {
-    // Кадр из пула похож на недавний — берём другой свободный, чтобы картинки в канале не повторялись.
-    const alt = pickImage(topic, idea.cat, [image]);
-    if (alt && alt !== image) image = alt;
-  }
+  // Единый выбор картинки: свежий тематический 3D-фон с Анной, иначе — кадр пула,
+  // не похожий на последние публикации (по dHash), иначе — новая генерация.
+  const chosen = await selectPostImage(topic, idea.cat);
+  const image = chosen?.file || idea.image;
   let id: number;
   try {
     const { caption, rest } = splitPost(text);
@@ -223,8 +219,6 @@ export async function publishPromoPost(bot: Bot, idea: PostIdea): Promise<{ id: 
     id = msg.message_id;
   }
   rememberChannelText(text);
-  markImageUsed(image);
-  await rememberImageHash(image);
   pushTo(USED_POSTS, topic);
   kvSet("channel:last_post_day", new Date().toISOString().slice(0, 10));
   return { id, cat: idea.cat, topic };

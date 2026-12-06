@@ -151,6 +151,26 @@ export function pickImage(topic: string, cat: Category, exclude: string[] = []):
   return area;
 }
 
+/**
+ * Кандидаты из пула, отсортированные по убыванию релевантности теме.
+ * Единый публикатор картинок перебирает их по очереди, пока не найдёт
+ * кадр, не похожий на последние публикации (по dHash).
+ */
+export function poolCandidates(topic: string, cat: Category): string[] {
+  const low = (topic + " " + CATEGORY_TITLES[cat]).toLowerCase();
+  const used = usedImages();
+  const scoreOf = (p: { file: string; tags: string[] }) => {
+    let score = 0;
+    for (const t of p.tags) if (low.includes(t)) score += t.length;
+    if (used.includes(p.file)) score -= 100;
+    return score;
+  };
+  return [...ALL_POOL]
+    .map((p) => ({ file: p.file, score: scoreOf(p) }))
+    .sort((a, b) => b.score - a.score)
+    .map((p) => p.file);
+}
+
 /** Все кадры пула — для подбора разных кадров внутри одного ролика. */
 export function poolFiles(): string[] {
   return ALL_POOL.map((p) => p.file);

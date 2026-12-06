@@ -9,16 +9,17 @@ import {
 } from "./db";
 import { generateQuick, generateLong, generateFallback, transcribeAudio, describeImage, hasGroq, translate, detectLanguageLLM } from "./llm";
 import { downloadTelegramFile, toMp3, extractAudio, extractFrames, extractTextFromFile } from "./media";
-import { mainKeyboard, serviceCard, priceList, categoryKeyboard, serviceKeyboard, languageKeyboard, cabinetKeyboard, areaKeyboard } from "./texts";
+import { mainKeyboard, serviceCard, priceList, categoryKeyboard, serviceKeyboard, serviceActionKeyboard, languageKeyboard, cabinetKeyboard, areaKeyboard } from "./texts";
 import { calcStep } from "./calcroute";
 import { activeSub, chargeSub, startSub, closeExpiredSubs, subsToRemind, markSubReminded, subLine, fmtDate as subDate } from "./subs";
 import { startFlow, getFlow, clearFlow, saveAnswers } from "./state";
 import { degradedLegalAnswer, fillMissingBlocks as fillMissingBlocksShared, normsForTopic } from "./degrade";
 import { splitText } from "./split";
+import { validateAnswer, cautiousAnswer, templatePrompt, type AnswerKind } from "./answerTemplate";
 import { findPayment, findPaymentForOrder, markMatched, parseStatementFile, parseText, addStatement, statementSummary } from "./statement";
 import { fetchIncoming, isSeen, markSeen, sberConfigured } from "./sber";
 import { isProcessed, markProcessed, payKey } from "./idempotency";
-import { priceForOrder, waitingDays, payableTotal, moneyFmt, quotedTotal, escalationNotice, priceLadder, round2 } from "./pricing";
+import { priceForOrder, waitingDays, payableTotal, moneyFmt, quotedTotal, escalationNotice, growthNotice, priceLadder, round2 } from "./pricing";
 import { receiptData, buildReceiptPdf, receiptText } from "./receipt";
 import { detectKind, looksLikeStatement, textLooksLikeStatement, buildRequestText, clipForBrief, RECOGNIZE_FAILED, IMAGE_FAILED } from "./incoming";
 import {
@@ -28,7 +29,7 @@ import {
 import { bio, bioShort, NAME_FULL } from "./bio";
 import {
   CHANNEL_ID, parseAdminIntent, planText, channelStatus, channelStats, isPaused, pauseChannel, resumeChannel,
-  publishPost, publishPoll, runAutoPost, runAutoPoll, CONTENT_PLAN, POLL_PLAN,
+  publishPost, publishPoll, runAutoPost, runAutoPoll, runAutoCartoon, CONTENT_PLAN, POLL_PLAN,
   recordChannelPost, recordPollVote, CHANNEL_LINK,
 } from "./channel";
 import { areaList, areasWithoutPost, publishAreaPost, publishAreaPoll } from "./areas";
@@ -58,7 +59,6 @@ import { pickArea } from "./promo";
 import { pickImage } from "./pool";
 import { postTopicFrom, pollTopicFrom, isBarePostCommand, isBarePollCommand, isYes, isNo } from "./cmdparse";
 import { fiscalStatusText, fiscalSmsStart, fiscalSmsCode, registerOrderReceipt, newIncomes, markIncomeSeen } from "./fiscal";
-import { listIncomes } from "./mytax";
 import { lawyerSystem, loadHistory, saveTurn, historyText, checkQuality, qualityFixPrompt } from "./lawyer";
 import {
   normsPrompt,
@@ -81,9 +81,6 @@ import { looksLikeBankNotice, parseBankNotice } from "./sms";
 import { robokassaConfig, paymentLink } from "./robokassa";
 import { createPayApp } from "./payroutes";
 import { findLawyersInCity, geocodeCity, lawyerIntent, lawyersReply } from "./lawyers";
-// Автосценарий «ГАЙД» (лид-магнит → касания 24/72 ч → оплата 990 ₽).
-import { initGaid, gaidHandleText, gaidHandleStart, gaidHandleCallback, gaidSweep } from "./gaidwire";
-import { gaidStatsText } from "./gaid";
 
 /** Идея, которую бот предложил Анне и ждёт подтверждения. */
 const pendingPost = new Map<number, PostIdea>();
@@ -156,6 +153,8 @@ async function offerPollIdea(chatId: number) {
 
 const BOT_TOKEN = process.env.BOT_TOKEN || "";
 const ADMIN_ID = Number(process.env.ADMIN_CHAT_ID || "0");
+/** Аккаунт Анны (владелец канала и бота). */
+const OWNER_ID = Number(process.env.OWNER_ID || "1217442867");
 const DATA_DIR = process.env.DATA_DIR || "/data";
 const BOT_NAME = "Юрист Анна · Мурманск";
 
@@ -197,7 +196,9 @@ function hasPaidOrder(userId: number): boolean {
 }
 
 function isAdminUser(userId: number): boolean {
-  return (ADMIN_ID && userId === ADMIN_ID) || isAdmin(userId);
+  if (ADMIN_ID && userId === ADMIN_ID) return true;
+  if (OWNER_ID && userId === OWNER_ID) return true;
+  return isAdmin(userId);
 }
 
 /**
@@ -472,7 +473,7 @@ async function checkPayment(chatId: number, userId: number, orderId: number, lan
   const total = payableTotal(order);
   const row = findPaymentForOrder(order.base_price, total, order.created_at, ESCALATION_PER_DAY, order.kopecks ?? 0, order.id);
   if (!row) {
-    await sendLong(chatId, await ui(lang, userId, "paid_not_found", { sum: money(total) }));
+    await sendLong(chatId, (await ui(lang, userId, "paid_not_found", { sum: money(total) })) + "\n\n" + growthNotice(order));
     await notifyAdmin(`⚠️ Клиент нажал «Я оплатил», но перевод на ${money(total)} по заказу #${orderId} не найден в выписке.`);
     return;
   }
@@ -536,6 +537,17 @@ async function fiscalForOrder(orderId: number) {
       /* не критично */
     }
   } else {
+    // Статус НПД ещё не подтверждён ФНС — фиктивный чек не рисуем:
+    // клиенту говорим, что чек придёт после подтверждения статуса.
+    try {
+      await sendLong(
+        order.user_id,
+        `🧾 Чек в «Мой налог» по заказу #${orderId} пока не зарегистрирован: статус самозанятости ещё не подтверждён ФНС.\n` +
+          `Как только статус подтвердится, чек на ${money(amount)} будет сформирован автоматически и придёт сюда.`,
+      );
+    } catch {
+      /* клиент мог заблокировать бота */
+    }
     try {
       await sendLong(ADMIN_ID, `⚠️ Чек ФНС по заказу #${orderId} не отправлен: ${r.error}`);
     } catch {
@@ -549,6 +561,20 @@ async function fiscalForOrder(orderId: number) {
 async function startWork(chatId: number, orderId: number) {
   const order = getOrder(orderId);
   if (!order) return;
+  // «Нет оплаты — нет услуги»: платную услугу не начинаем без подтверждённой
+  // оплаты. Любой путь выдачи (вебхук, сверка выписки, ручная команда) — здесь.
+  if (order.base_price > 0 && !order.paid_at) {
+    console.error(`startWork: заказ #${orderId} без оплаты — работа не выдаётся`);
+    try {
+      await sendLong(
+        chatId,
+        `⏳ Заказ #${orderId}: работа начнётся после поступления оплаты. Сейчас к оплате — ${money(payableTotal(order))}.`,
+      );
+    } catch {
+      /* клиент мог заблокировать бота */
+    }
+    return;
+  }
   const svc = findService(order.service_code);
   if (!svc) return;
   const answers = safeJson(order.answers);
@@ -562,7 +588,10 @@ async function startWork(chatId: number, orderId: number) {
     `Правовое основание (обязательно укажи в ответе со ссылкой на закон, статью, часть, пункт): ${basis}\n\n` +
     `Данные клиента:\n${brief}\n\n` +
     `Дай большой развёрнутый ответ по структуре, без сокращений.`;
-  const sys = lawyerSystem("ru") + normsPrompt(`${svc.title} ${svc.brief} ${brief}`);
+  const sys =
+    lawyerSystem("ru") +
+    templatePrompt("full", "ru") +
+    normsPrompt(`${svc.title} ${svc.brief} ${brief}`);
   let draft = "";
   // Жёсткий лимит времени: клиент не должен ждать вечно. 90 с на ответ, 60 с на перегенерацию.
   try {
@@ -615,6 +644,21 @@ async function startWork(chatId: number, orderId: number) {
     draft =
       "Материал по заказу готовится, но разбор не отобразился сразу — попробуйте обновить заказ через «Мои заказы», " +
       "либо напишите мне, и я завершу разбор вручную.";
+  } else {
+    // Полный ответ по заказу проверяем по шаблону: 14 блоков, «Оговорка»,
+    // «Что уточнить», полные реквизиты норм. Не прошёл — пишем Анне в лог
+    // и отдаём осторожный ответ без выдуманных номеров.
+    const v = validateAnswer(draft, "full");
+    if (!v.ok) {
+      await notifyAdmin(
+        `⚠️ Полный ответ по заказу #${orderId} не прошёл проверку шаблона.\n` +
+          `Не хватает блоков: ${v.missing.join(", ") || "—"}\n` +
+          `Порядок нарушен: ${v.order.join(", ") || "—"}\n` +
+          `Проблемы со ссылками: ${v.citations.slice(0, 3).join(" | ") || "—"}\n` +
+          `Обещания: ${v.guarantees.join(", ") || "—"}`,
+      );
+      draft = cautiousAnswer(`${svc.title} ${brief}`.slice(0, 120), "full", "ru");
+    }
   }
   const text = `${citationWarning(draft)}\n\n${DISCLAIMER}`;
   updateOrder(orderId, { result: text, status: "issued", deadline_at: Date.now() + 3 * 86400000 });
@@ -646,6 +690,42 @@ function safeJson(s: string): Record<string, string> {
 }
 
 /* ---------- кабинет: команды Анны ---------- */
+
+/** Отчёт для Анны: заказы, оплаты, канал. Только по данным базы, без выдумок. */
+function reportText(): string {
+  const s = stats();
+  const paid = paidOrders();
+  const awaiting = awaitingOrders();
+  const open = openOrders();
+  const paidSum = paid.reduce((a, o) => a + (o.price || 0), 0);
+  const lines = [
+    "🧾 Отчёт по заказам",
+    `Всего заказов: ${s.total}`,
+    `Оплачено: ${s.paid} (сумма ${moneyFmt(paidSum)})`,
+    `Ожидают оплаты: ${awaiting.length}`,
+    `Открытых заказов: ${open.length}`,
+    `Клиентов: ${s.clients}`,
+    "",
+    "📢 Канал: " + CHANNEL_ID + " — https://t.me/anna_legal_help",
+    `Автопосты: ${isPaused() ? "на паузе" : "работают"}`,
+  ];
+  if (awaiting.length) {
+    lines.push("", "Ожидают оплаты (сумма к оплате с учётом роста):");
+    for (const o of awaiting.slice(0, 20)) {
+      lines.push(
+        `• #${o.id} ${findService(o.service_code)?.title || o.service_code} — ${moneyFmt(payableTotal(o))}` +
+          ` (база ${moneyFmt(o.base_price || 0)}, дней ожидания ${waitingDays(o.created_at, Date.now())})`,
+      );
+    }
+  }
+  if (paid.length) {
+    lines.push("", "Оплачены и ждут выдачи:");
+    for (const o of paid.slice(0, 20)) {
+      lines.push(`• #${o.id} ${findService(o.service_code)?.title || o.service_code} — ${moneyFmt(o.price || 0)}`);
+    }
+  }
+  return lines.join("\n");
+}
 
 async function handleAdminIntent(chatId: number, text: string): Promise<boolean> {
   const lowText = (text || "").toLowerCase().trim();
@@ -840,6 +920,26 @@ async function handleAdminIntent(chatId: number, text: string): Promise<boolean>
   if (intent.kind === "resume") {
     resumeChannel();
     await sendLong(chatId, "▶️ Автопосты и опросы снова работают.");
+    return true;
+  }
+
+  if (intent.kind === "publish_video") {
+    const prev = loadPreview();
+    if (!prev) {
+      await sendLong(chatId, "Черновик ролика не найден. Скажите «мультик» — сделаю новый.");
+      return true;
+    }
+    try {
+      const r = await publishCartoon({ cat: prev.cat, topic: prev.topic, image: pickImage(prev.topic, prev.cat) });
+      await sendLong(chatId, `✅ Мультик опубликован в канале (сообщение ${r.id}, ${r.seconds} сек).\nТема: ${prev.topic}`);
+    } catch (e) {
+      await sendLong(chatId, `⚠️ Не удалось опубликовать: ${(e as Error).message}`);
+    }
+    return true;
+  }
+
+  if (intent.kind === "report") {
+    await sendLong(chatId, reportText());
     return true;
   }
 
@@ -1283,9 +1383,6 @@ async function applyClientStatement(
 async function handleText(chatId: number, userId: number, username: string, text: string, fromMedia = false) {
   let lang = userLang(userId);
 
-  // Сценарий «ГАЙД»: кодовое слово — сразу ссылка на лид-магнит.
-  if (await gaidHandleText(chatId, userId, username, text)) return;
-
   // Клиент отвечает на «Опишите ситуацию» после кнопки бесплатной диагностики.
   if ((kvGet(`diagwait:${userId}`) || "") === "1" && !isAdminUser(userId) && text.trim().length >= 15) {
     kvSet(`diagwait:${userId}`, "");
@@ -1330,7 +1427,6 @@ async function handleText(chatId: number, userId: number, username: string, text
       if (cmd === "stats") {
         const s = stats();
         await sendLong(chatId, `Заказов: ${s.total}, оплачено: ${s.paid}, выручка: ${money(s.revenue)}, клиентов: ${s.clients}`);
-        await sendLong(chatId, gaidStatsText());
         return;
       }
       if (cmd === "orders") {
@@ -1530,7 +1626,7 @@ async function handleText(chatId: number, userId: number, username: string, text
     let body = orders.length ? lines.join("\n") : await ui(lang, userId, "no_order");
     // Показываем актуальную сумму и предупреждение о росте цены по неоплаченным заказам.
     if (unpaid.length) {
-      body += "\n\n" + unpaid.map((o) => `#${o.id}: ${escalationNotice(payableTotal(o))}`).join("\n\n");
+      body += "\n\n" + unpaid.map((o) => `#${o.id}: ${growthNotice(o)}`).join("\n\n");
     }
     await sendLong(chatId, body);
     return;
@@ -1619,7 +1715,22 @@ async function handleText(chatId: number, userId: number, username: string, text
       return;
     }
     if (a.kind === "services") {
-      await sendLong(chatId, await ui(lang, userId, "category_menu"), { reply_markup: categoryKeyboard() as any });
+      // «Услуги и цены»: полный прайс по отраслям + переход в отрасль.
+      await sendLong(chatId, await localized(priceList(), lang), { reply_markup: categoryKeyboard() as any });
+      return;
+    }
+    if (a.kind === "diag") {
+      // Бесплатная диагностика: 0 ₽, цену не устанавливаем.
+      await sendLong(
+        chatId,
+        await localized(
+          "🆓 Бесплатная диагностика — 0 ₽.\n\nОпишите ситуацию: что произошло, с кем и когда. " +
+            "Разберу, какие нормы применимы, что делать по шагам и какие документы понадобятся.",
+          lang,
+          customLang,
+        ),
+      );
+      await beginService(chatId, userId, username, "diag", lang);
       return;
     }
     if (a.kind === "category") {
@@ -1820,13 +1931,14 @@ async function produceLegalAnswer(
   lang: Lang,
   customLang?: string,
   ack = true,
+  kind: AnswerKind = "short",
 ): Promise<string> {
   // Первая реакция — сразу: клиент видит, что вопрос принят, пока модель думает.
   if (ack) await quickAck(userId, lang, customLang || kvGet(`lang:${userId}`) || "", "text");
   const turns = loadHistory(userId);
   // Ответ юриста: модель может ссылаться только на нормы из проверенной базы,
   // а после генерации каждая ссылка сверяется с базой.
-  const sys = lawyerSystem(lang, customLang) + normsPrompt(text);
+  const sys = lawyerSystem(lang, customLang) + templatePrompt(kind, lang) + normsPrompt(text);
   const t0 = Date.now();
   let answer = "";
   try {
@@ -1924,6 +2036,52 @@ async function produceLegalAnswer(
       lang,
       customLang,
     );
+  }
+  // Проверка шаблона ответа: все блоки по порядку, «Оговорка» и «Что уточнить»,
+  // у каждой нормы — полное наименование акта и номер статьи, без обещаний.
+  let vres = validateAnswer(answer, kind);
+  if (!vres.ok && Date.now() - t0 < 220_000) {
+    // Одна попытка переписать ответ строго по шаблону.
+    try {
+      const fixed = await generateLong(
+        sys +
+          "\n\nТвой предыдущий ответ не прошёл проверку структуры. Перепиши ответ строго по шаблону ниже, " +
+          "не меняя порядок заголовков и не выдумывая реквизиты норм.\n" +
+          templatePrompt(kind, lang) +
+          "\nЧто было не так: " +
+          JSON.stringify({
+            missing: vres.missing,
+            order: vres.order,
+            citations: vres.citations.slice(0, 5),
+            guarantees: vres.guarantees,
+          }),
+        historyText(turns) + "Вопрос клиента: " + text,
+        120_000,
+      );
+      const cand = stripInventedActs(sanitizePost(fixed?.text || ""));
+      if (cand && cand.trim().length >= 200) {
+        const v2 = validateAnswer(cand, kind);
+        if (v2.ok) {
+          answer = cand;
+          vres = v2;
+        }
+      }
+    } catch (e) {
+      console.error("lawyer template regen", e);
+    }
+  }
+  if (!vres.ok) {
+    // Ответ не по шаблону: клиенту — осторожный разбор без выдуманных номеров,
+    // Анне — служебный лог с причинами.
+    await notifyAdmin(
+      `⚠️ Ответ не прошёл проверку шаблона (${kind}).\n` +
+        `Не хватает блоков: ${vres.missing.join(", ") || "—"}\n` +
+        `Порядок нарушен: ${vres.order.join(", ") || "—"}\n` +
+        `Проблемы со ссылками: ${vres.citations.slice(0, 3).join(" | ") || "—"}\n` +
+        `Обещания: ${vres.guarantees.join(", ") || "—"}\n` +
+        `Текст запроса: ${String(text).slice(0, 200)}`,
+    );
+    answer = cautiousAnswer(String(text).slice(0, 120), kind, lang);
   }
   answer = citationWarning(answer);
   saveTurn(userId, text, answer);
@@ -2226,10 +2384,63 @@ ${paymentLine(t0)}${cfg0.bank ? `, ${cfg0.bank}` : ""}.
     if (o.notified >= days) continue;
     const total = payableTotal(o);
     try {
-      await sendLong(o.user_id, t(userLang(o.user_id), "reminder", { id: o.id, per: String(ESCALATION_PER_DAY), sum: money(total) }));
+      await sendLong(
+        o.user_id,
+        (await localized(t(userLang(o.user_id), "reminder", { id: o.id, per: String(ESCALATION_PER_DAY), sum: money(total) }), userLang(o.user_id))) +
+          "\n\n" + (await localized(growthNotice(o), userLang(o.user_id))),
+      );
       updateOrder(o.id, { notified: days });
     } catch {
       /* игнорируем */
+    }
+  }
+}
+
+/**
+ * Предупреждение о росте цены ЗАРАНЕЕ (за 6–12 часов до следующего дня ожидания).
+ * Клиенту: «завтра цена вырастет на 3 000 ₽, если не оплатите». Анне — списком.
+ * Дубликаты не отправляем: метка на заказ и номер дня ожидания.
+ */
+async function sweepGrowthWarnings() {
+  const now = Date.now();
+  const warned: string[] = [];
+  for (const o of openOrders()) {
+    if (o.status !== "awaiting") continue;
+    if (o.base_price <= 0) continue;
+    const days = waitingDays(o.created_at, now);
+    const nextGrowthAt = o.created_at + (days + 1) * 24 * 3600_000;
+    const hoursLeft = (nextGrowthAt - now) / 3600_000;
+    if (hoursLeft < 6 || hoursLeft > 12) continue;
+    const key = `growthwarn:${o.id}:${days + 1}`;
+    if (kvGet(key)) continue;
+    kvSet(key, String(nextGrowthAt));
+    const current = payableTotal(o);
+    const next = current + ESCALATION_PER_DAY;
+    try {
+      await sendLong(
+        o.user_id,
+        (await localized(
+          `⚠️ Заказ #${o.id}: завтра цена вырастет на ${money(ESCALATION_PER_DAY)}, если не оплатить.\n\n` +
+            `Сейчас к оплате — ${money(current)}.\n` +
+            `После роста — ${money(next)}.\n\n` +
+            `${paymentLine(current)}\n\nОплатите до завтра — и сумма зафиксируется.`,
+          userLang(o.user_id),
+        )),
+        { reply_markup: { inline_keyboard: [[{ text: "✅ Я оплатил", callback_data: `paid:${o.id}` }]] } as any },
+      );
+      warned.push(`#${o.id} ${findService(o.service_code)?.title || o.service_code} — ${money(current)} → ${money(next)}`);
+    } catch {
+      /* клиент мог заблокировать бота */
+    }
+  }
+  if (warned.length) {
+    try {
+      await notifyAdmin(
+        `⏳ Завтра цена вырастет на ${money(ESCALATION_PER_DAY)} у ${warned.length} заказ(ов):\n` +
+          warned.map((x) => `• ${x}`).join("\n"),
+      );
+    } catch {
+      /* лог не критичен */
     }
   }
 }
@@ -2245,6 +2456,11 @@ async function runChannelCycle() {
     await runAutoPoll(bot);
   } catch (e) {
     console.error("autoPoll", e);
+  }
+  try {
+    await runAutoCartoon();
+  } catch (e) {
+    console.error("autoCartoon", e);
   }
 }
 
@@ -2284,13 +2500,6 @@ bot.command("start", async (ctx) => {
   const id = ctx.from!.id;
   const lang = userLang(id);
   try {
-    // Диплинки сценария: start=lead_magnet и start=buy_faceless.
-    const raw = ctx.msg?.text || "";
-    const payload = /^\/start(?:@\w+)?\s+(\S+)/.exec(raw)?.[1] || "";
-    if (payload && await gaidHandleStart(id, ctx.chat.id, payload, ctx.from!.username || "")) {
-      await sendMenu(id);
-      return;
-    }
     await sendLong(id, await ui(lang, id, "start"));
     await sendLong(id, await localized(bio(lang), lang));
     await sendMenu(id);
@@ -2423,8 +2632,6 @@ bot.on("callback_query:data", async (ctx) => {
   }
   if (!data) return;
   try {
-    // Сценарий «ГАЙД»: кнопка выбора ниши.
-    if (await gaidHandleCallback(ctx.from!.id, ctx.chat!.id, data)) return;
     await handleCallback(ctx, data);
   } catch (e) {
     console.error("callback_query", e);
@@ -2468,6 +2675,42 @@ async function handleCallback(ctx: any, data: string) {
       } catch (e) {
         await ctx.reply(`⚠️ Не удалось: ${(e as Error).message}`);
       }
+      return;
+    }
+    if (rawId === "plan") {
+      await ctx.reply(planText());
+      return;
+    }
+    if (rawId === "status") {
+      await ctx.reply(channelStatus());
+      return;
+    }
+    if (rawId === "pause") {
+      pauseChannel();
+      await ctx.reply("⏸ Автопосты, опросы и мультики на паузе. Скажите «продолжай», чтобы вернуть.");
+      return;
+    }
+    if (rawId === "resume") {
+      resumeChannel();
+      await ctx.reply("▶️ Автопосты, опросы и мультики снова работают.");
+      return;
+    }
+    if (rawId === "publish_video") {
+      const prev = loadPreview();
+      if (!prev) {
+        await ctx.reply("Черновик ролика не найден. Скажите «мультик» — сделаю новый.");
+        return;
+      }
+      try {
+        const r = await publishCartoon({ cat: prev.cat, topic: prev.topic, image: pickImage(prev.topic, prev.cat) });
+        await ctx.reply(`✅ Мультик опубликован в канале (сообщение ${r.id}, ${r.seconds} сек).\nТема: ${prev.topic}`);
+      } catch (e) {
+        await ctx.reply(`⚠️ Не удалось опубликовать: ${(e as Error).message}`);
+      }
+      return;
+    }
+    if (rawId === "report") {
+      await ctx.reply(reportText());
       return;
     }
     if (rawId === "cartoon") {
@@ -2705,8 +2948,73 @@ async function handleCallback(ctx: any, data: string) {
     if (!svc) return;
     const lang = userLang(ctx.from!.id);
     // Карточка услуги бывает длиннее 4096 символов — режем на части.
+    await sendLong(ctx.chat!.id, await localized(serviceCard(rawId), lang), {
+      reply_markup: serviceActionKeyboard(rawId) as any,
+    });
+    return;
+  }
+
+  // «Цена и условия»: точная сумма, что входит, срок, рост цены, реквизиты оплаты.
+  if (kind === "svcinfo" && rawId) {
+    const svc = findService(rawId);
+    if (!svc) return;
+    const lang = userLang(ctx.from!.id);
+    const cfg = payConfig();
+    await sendLong(
+      ctx.chat!.id,
+      await localized(
+        [
+          `💵 ${svc.title} — ${money(svc.price)}`,
+          "",
+          svc.short,
+          "",
+          "Что входит:",
+          ...svc.includes.map((i) => `• ${i}`),
+          "",
+          `Срок: ${svc.deadline}`,
+          "",
+          "Как растёт цена:",
+          escalationNotice(svc.price),
+          "",
+          "Как оплатить:",
+          paymentLine(svc.price) + (cfg.bank ? `, ${cfg.bank}` : "") + ".",
+          "",
+          "Работу начинаю после поступления оплаты. Чек — на фактически полученную сумму.",
+        ].join("\n"),
+        lang,
+      ),
+      { reply_markup: serviceActionKeyboard(rawId) as any },
+    );
+    return;
+  }
+
+  // «Оплатить»: заводим заказ и ведём клиента по брифу к оплате.
+  if (kind === "svcbuy" && rawId) {
+    const svc = findService(rawId);
+    if (!svc) return;
+    const lang = userLang(ctx.from!.id);
     await sendLong(ctx.chat!.id, await localized(serviceCard(rawId), lang));
     await beginService(ctx.chat!.id, ctx.from!.id, ctx.from!.username || "", rawId, lang);
+    return;
+  }
+
+  // «Мои заказы» из экрана услуги.
+  if (kind === "myorders") {
+    const lang = userLang(ctx.from!.id);
+    await sendLong(ctx.chat!.id, await ui(lang, ctx.from!.id, "no_order"));
+    const orders = listOrders().filter((o) => o.user_id === ctx.from!.id).slice(0, 10);
+    if (orders.length) {
+      await sendLong(
+        ctx.chat!.id,
+        orders
+          .map((o) => {
+            const paid = o.status === "paid" || o.status === "issued" || !!o.paid_at;
+            const sum = paid ? o.price : payableTotal(o);
+            return `#${o.id} ${findService(o.service_code)?.title || o.service_code} — ${o.status} — ${money(sum)}`;
+          })
+          .join("\n"),
+      );
+    }
     return;
   }
 
@@ -2909,8 +3217,8 @@ const guardDeps: GuardDeps = {
 
 app.get("/cron", async (c) => {
   await sweepPayments();
-  await gaidSweep();
   await remindUnpaid();
+  await sweepGrowthWarnings();
   await remindSubs();
   await runChannelCycle();
   // Сторож канала: внутри свой интервал (по умолчанию раз в сутки),
@@ -2935,28 +3243,6 @@ app.get("/guard", async (c) => {
 });
 
 await bot.init();
-
-// Автосценарий «ГАЙД»: зависимости для лид-магнита, касаний и подтверждения оплаты.
-initGaid({
-  send: (chatId, text) => sendLong(chatId, text),
-  sendDocument: async (chatId, name, data, caption) => {
-    await bot.api.sendDocument(chatId, new InputFile(new Uint8Array(data)), caption ? { caption } : undefined);
-  },
-  sendButtons: async (chatId, text, buttons) => {
-    await bot.api.sendMessage(chatId, text, {
-      reply_markup: { inline_keyboard: [buttons.map((b) => [{ text: b.text, callback_data: b.callback }])] } as any,
-    });
-  },
-  notifyAdmin: (text) => sendLong(ADMIN_ID, text),
-  payPhone: () => payConfig().phone,
-  payName: () => payConfig().name,
-  payBank: () => payConfig().bank,
-  listFnsIncomes: async () => {
-    const res = await listIncomes(200);
-    if (!res.ok) return [];
-    return res.data.map((i) => ({ uuid: i.uuid, amount: i.amount, ts: i.ts }));
-  },
-});
 
 // Авто-опрос банка по API — дополнительный канал. Если ключи SBER_* не заданы,
 // пишем об этом один раз при старте: остальные пути (ФНС «Мой налог», выписка,
@@ -3019,8 +3305,8 @@ async function remindSubs(): Promise<void> {
 
 setInterval(() => {
   sweepPayments().catch(() => {});
-  gaidSweep().catch(() => {});
   remindUnpaid().catch(() => {});
+  sweepGrowthWarnings().catch(() => {});
   remindSubs().catch(() => {});
   runChannelCycle().catch(() => {});
   // Сторож канала: раз в сутки по своему интервалу (GUARD_INTERVAL_MIN).

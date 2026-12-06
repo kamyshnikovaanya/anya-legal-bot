@@ -181,6 +181,29 @@ export function escalationNoticeShort(): string {
   );
 }
 
+/**
+ * Полное уведомление о росте цены по конкретному заказу.
+ * Показывает клиенту: базовую цену, НАЧИСЛЕННЫЙ рост за полные дни ожидания
+ * («цена выросла на N ₽ за M дней») и итоговую сумму к оплате.
+ */
+export function growthNotice(order: OrderLike, now: number = Date.now()): string {
+  const p = priceForOrder(order, now);
+  if (p.base <= 0) return "✅ Эта услуга бесплатная — роста цены нет, сумма 0 ₽.";
+  if (p.paid) return `✅ Оплачено ${moneyFmt(p.total)} — сумма зафиксирована.`;
+  if (p.escalationDays <= 0) {
+    return (
+      `Сейчас к оплате — ${moneyFmt(p.total)} (базовая цена). ` +
+      `Цена пока не выросла, но каждый полный день без оплаты добавляет ${moneyFmt(ESCALATION_PER_DAY)}.`
+    );
+  }
+  return (
+    `⚠️ Цена выросла на ${moneyFmt(p.escalation)} за ${p.escalationDays} ${pluralDays(p.escalationDays)} ожидания оплаты ` +
+    `(по ${moneyFmt(ESCALATION_PER_DAY)} за полный день).\n` +
+    `Сейчас к оплате — ${moneyFmt(p.total)} (базовая цена ${moneyFmt(p.base)} + рост ${moneyFmt(p.escalation)}). ` +
+    `Сумма фиксируется в момент оплаты.`
+  );
+}
+
 export function pluralDays(n: number): string {
   const mod10 = n % 10;
   const mod100 = n % 100;
